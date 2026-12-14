@@ -9,13 +9,14 @@ on:
       tag:
         description: "Release tag (e.g. v1.0.1)"
         required: true
-        default: "v1.2.16"
+        default: "v2.0.0"
 
 permissions:
   contents: write
 
 env:
   PLUGIN_ID: aistudio2api
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   SPIDERMONKEY_TAG: v158.0.1-aistudio2api.2
   LIBWEBP_TAG: v1.6.0-aistudio2api.1
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -61,6 +62,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Check release tag against registry
+        id: ver
+        shell: bash
+        run: |
+          VERSION=$(jq -er --arg id "$PLUGIN_ID" '.plugins[] | select(.id == $id) | .version' registry.json)
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$RELEASE_TAG" != "v$VERSION" ]]; then
+            echo "Expected release tag v$VERSION, got $RELEASE_TAG" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -111,21 +123,12 @@ jobs:
             curl -fsSL "https://github.com/Mag1cFall/firefox/releases/download/${SPIDERMONKEY_TAG}/spidermonkey-${SPIDERMONKEY_TAG}-darwin-amd64.tar.gz" | tar -xz -C spidermonkey-darwin-amd64
             curl -fsSL "https://github.com/Mag1cFall/libwebp/releases/download/${LIBWEBP_TAG}/libwebp-${LIBWEBP_TAG}-darwin-amd64.tar.gz" | tar -xz -C libwebp-darwin-amd64
           elif [ "${{ matrix.sm_platform }}" = "windows-arm64" ] || [ "${{ matrix.sm_platform }}" = "linux-amd64-glibc228" ] || [ "${{ matrix.sm_platform }}" = "linux-arm64-glibc228" ]; then
-            curl -fsSL "https://github.com/${{ github.repository }}/releases/download/deps-v1/spidermonkey-${SPIDERMONKEY_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C spidermonkey
-            curl -fsSL "https://github.com/${{ github.repository }}/releases/download/deps-v1/libwebp-${LIBWEBP_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C libwebp
+            curl -fsSL "https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/download/deps-v1/spidermonkey-${SPIDERMONKEY_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C spidermonkey
+            curl -fsSL "https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/download/deps-v1/libwebp-${LIBWEBP_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C libwebp
           else
             curl -fsSL "https://github.com/Mag1cFall/firefox/releases/download/${SPIDERMONKEY_TAG}/spidermonkey-${SPIDERMONKEY_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C spidermonkey
             curl -fsSL "https://github.com/Mag1cFall/libwebp/releases/download/${LIBWEBP_TAG}/libwebp-${LIBWEBP_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C libwebp
           fi
-
-      - name: Determine Version
-        id: ver
-        shell: bash
-        run: |
-          RAW_TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          VERSION="${RAW_TAG#v}"
-          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Run Go Vet & Unit Tests (Native Targets)
         if: matrix.goos == 'darwin' || matrix.goos == 'linux'
@@ -165,7 +168,7 @@ jobs:
             nm -gU -arch arm64 "out/${LIB_NAME}"
             test "$(nm -gU -arch arm64 "out/${LIB_NAME}" | wc -l | tr -d ' ')" = "5"
             CPA_PLUGIN_LIB_PATH="${PWD}/out/${LIB_NAME}" go test -v ./internal/cpa -run TestDynamicLibraryDLOpenABI
-            (cd out && zip -qr "../${PLUGIN_ID}_${{ steps.ver.outputs.version }}_darwin_arm64.zip" "${LIB_NAME}")
+            zip -qj "${PLUGIN_ID}_${{ steps.ver.outputs.version }}_darwin_arm64.zip" "out/${LIB_NAME}" LICENSE
 
             # 2. darwin/amd64 (cross-arch build + symbol verification)
             rm -rf out && mkdir -p out
@@ -177,7 +180,7 @@ jobs:
             go build -trimpath -ldflags="${LDFLAGS}" -buildmode=c-shared -o "out/${LIB_NAME}" ./cmd/aistudio2api-plugin
             nm -gU -arch x86_64 "out/${LIB_NAME}"
             test "$(nm -gU -arch x86_64 "out/${LIB_NAME}" | wc -l | tr -d ' ')" = "5"
-            (cd out && zip -qr "../${PLUGIN_ID}_${{ steps.ver.outputs.version }}_darwin_amd64.zip" "${LIB_NAME}")
+            zip -qj "${PLUGIN_ID}_${{ steps.ver.outputs.version }}_darwin_amd64.zip" "out/${LIB_NAME}" LICENSE
           else
             mkdir -p out
             ZIP_NAME="${PLUGIN_ID}_${{ steps.ver.outputs.version }}_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
@@ -210,7 +213,7 @@ jobs:
               test -z "$BAD_GLIBC"
               CPA_PLUGIN_LIB_PATH="${PWD}/out/${LIB_NAME}" go test -v ./internal/cpa -run TestDynamicLibraryDLOpenABI
             fi
-            (cd out && zip -qr "../${ZIP_NAME}" "${LIB_NAME}")
+            zip -qj "${ZIP_NAME}" "out/${LIB_NAME}" LICENSE
           fi
 
       - name: Upload Artifact
@@ -237,15 +240,9 @@ jobs:
           sha256sum *.zip > checksums.txt
           test "$(ls -1 *.zip | wc -l | tr -d ' ')" = "6"
           cat checksums.txt
-          RAW_TAG="${{ github.event.inputs.tag || github.ref_name }}"
-          if ! gh release view "$RAW_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$RAW_TAG" --title "$RAW_TAG" --generate-notes --repo "${{ github.repository }}"
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" *.zip checksums.txt --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" *.zip checksums.txt --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "$RELEASE_TAG" --generate-notes
           fi
-          for asset in *.zip checksums.txt; do
-            for attempt in 1 2 3 4 5; do
-              if gh release upload "$RAW_TAG" "$asset" --clobber --repo "${{ github.repository }}"; then
-                break
-              fi
-              sleep 3
-            done
-          done

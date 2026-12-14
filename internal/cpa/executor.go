@@ -23,13 +23,7 @@ import (
 
 type rpcExecutorRequest struct {
 	pluginapi.ExecutorRequest
-	StreamID       string `json:"stream_id,omitempty"`
-	HostCallbackID string `json:"host_callback_id,omitempty"`
-}
-
-type rpcExecutorHTTPRequest struct {
-	pluginapi.ExecutorHTTPRequest
-	HostCallbackID string `json:"host_callback_id,omitempty"`
+	StreamID string `json:"stream_id,omitempty"`
 }
 
 type rpcExecutorStreamResponse struct {
@@ -45,111 +39,38 @@ func (p *Plugin) handleExecutorIdentifier() (any, error) {
 	}, nil
 }
 
-func (p *Plugin) prepareExecutionContext(
-	baseCtx context.Context,
-	targetModel string,
-	storageJSON []byte,
-	authMetadata map[string]any,
-	authAttributes map[string]string,
-) (context.Context, *app.PluginRuntime, string, error) {
+func (p *Plugin) prepareExecutionContext(storage []byte, metadata map[string]any, attrs map[string]string) (context.Context, *app.PluginRuntime, error) {
+	if p.serviceStopped.Load() {
+		return nil, nil, pluginabi.NewError("service_unavailable", "AI Studio plugin is stopping", http.StatusServiceUnavailable)
+	}
+	c, err := decodeCredential(storage, metadata, attrs)
+	if err != nil {
+		return nil, nil, err
+	}
+	if c.id == "" || c.disabled() {
+		return nil, nil, pluginabi.NewError("invalid_auth", "CPA must select an enabled AI Studio credential", http.StatusUnauthorized)
+	}
 	rt, err := p.Runtime()
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, err
 	}
-
-	accountID := extractAccountIDFromAuth(nil, authMetadata, authAttributes)
-	needUpsert := true
-	if accountID != "" && rt.Pool() != nil {
-		if existing, ok := rt.Pool().AccountByID(accountID); ok && existing != nil && existing.State != aistudio.AccountAuthRequired {
-			needUpsert = false
+	ctx := p.pluginCtx()
+	cfg, _, state, ok := rt.Pool().CredentialSnapshot(c.id)
+	// An in-flight request can carry older settings than the last auth.parse.
+	// Only bootstrap a missing account here; never re-enable or roll back a cached one.
+	if !ok && c.state != nil {
+		if err := p.applyCredential(ctx, rt, &c); err != nil {
+			return nil, nil, err
 		}
+		cfg, _, state, ok = rt.Pool().CredentialSnapshot(c.id)
 	}
-	if needUpsert && len(storageJSON) > 0 {
-		var payload AuthFilePayload
-		_ = json.Unmarshal(storageJSON, &payload)
-		if accountID == "" {
-			accountID = extractAccountIDFromAuth(storageJSON, authMetadata, authAttributes)
-		}
-		if state, ok := extractStorageStateFromPayload(storageJSON, payload); ok {
-			if acc, uErr := p.upsertAccountInRuntime(baseCtx, rt, accountID, payload, state, false); uErr == nil && acc.ID != "" {
-				accountID = strings.ToLower(strings.TrimSpace(acc.ID))
-			}
-		}
+	if !ok || !cfg.Enabled || state == aistudio.AccountAuthRequired || state == aistudio.AccountRestricted {
+		return nil, nil, pluginabi.NewError("invalid_auth", "Selected AI Studio credential is unavailable or requires login", http.StatusUnauthorized)
 	}
-
-	if err := rt.EnsureRunning(baseCtx); err != nil {
-		return nil, nil, accountID, pluginabi.NewError("service_unavailable", "AIStudio2API runtime failed to start: "+err.Error(), http.StatusServiceUnavailable)
+	if err := rt.EnsureRunning(ctx); err != nil {
+		return nil, nil, pluginabi.NewError("service_unavailable", "AIStudio2API runtime failed to start: "+err.Error(), http.StatusServiceUnavailable)
 	}
-
-	reqCtx := baseCtx
-	if accountID != "" && p.ShouldPinExecutorAccount(baseCtx, rt, accountID, targetModel) {
-		if acc, ok := rt.Pool().AccountByID(accountID); ok && acc != nil {
-			reqCtx = app.ContextWithPinnedAccountID(reqCtx, acc.ID)
-		}
-	}
-	return reqCtx, rt, accountID, nil
-}
-
-// ShouldPinExecutorAccount reports whether an incoming executor request should pin
-// execution to accountID, unpinning when accountID is degraded or cooling down on
-// targetModel while other pool accounts remain enabled.
-func (p *Plugin) ShouldPinExecutorAccount(
-	ctx context.Context,
-	rt *app.PluginRuntime,
-	accountID string,
-	targetModel string,
-) bool {
-	if !boolOrDefault(p.Config().PinExecutorAccount, true) || rt == nil || rt.Pool() == nil {
-		return false
-	}
-	acc, ok := rt.Pool().AccountByID(strings.ToLower(strings.TrimSpace(accountID)))
-	if !ok || acc == nil || !acc.Config.Enabled {
-		return false
-	}
-	switch acc.State {
-	case aistudio.AccountAuthRequired, aistudio.AccountRestricted, aistudio.AccountUnavailable:
-		p.syncDegradedAccountIfChanged("", rt, acc.ID)
-		return false
-	}
-	if len(rt.Pool().EnabledAccounts()) <= 1 {
-		return true
-	}
-	cleanModel := StripModelPrefix(targetModel, p.Config().ModelPrefix)
-	cleanModel = strings.TrimPrefix(cleanModel, "models/")
-	if baseModel, _, suffixErr := aistudio.ApplyModelSuffix(cleanModel, aistudio.GenerationConfig{}); suffixErr == nil && baseModel != "" {
-		cleanModel = baseModel
-	}
-	cleanModel = rt.Pool().CanonicalModelID(cleanModel)
-	if cleanModel == "" {
-		return !rt.Pool().AccountCoolingDown(acc.ID, "")
-	}
-	sel := aistudio.AccountSelection{
-		ModelID:           cleanModel,
-		Method:            inferUpstreamMethodForModel(cleanModel),
-		AllowedAccountIDs: []string{acc.ID},
-	}
-	groups, err := rt.Pool().ClassifyCandidates(ctx, sel, nil)
-	if err != nil {
-		return !rt.Pool().AccountCoolingDown(acc.ID, cleanModel)
-	}
-	total := len(groups.WarmReady) + len(groups.StandbyReady) + len(groups.WarmAvailable) + len(groups.StandbyBusy) + len(groups.WarmBusy)
-	if total == 0 && sel.Method != "" && groups.EarliestCooldown.Until.IsZero() {
-		sel.Method = ""
-		if fallback, fErr := rt.Pool().ClassifyCandidates(ctx, sel, nil); fErr == nil {
-			total = len(fallback.WarmReady) + len(fallback.StandbyReady) + len(fallback.WarmAvailable) + len(fallback.StandbyBusy) + len(fallback.WarmBusy)
-		}
-	}
-	return total > 0
-}
-
-func resolveExecutorTargetModel(model string, payload []byte) string {
-	if trimmed := strings.TrimSpace(model); trimmed != "" {
-		return trimmed
-	}
-	if len(payload) > 0 {
-		return strings.TrimSpace(gjson.GetBytes(payload, "model").String())
-	}
-	return ""
+	return app.WithPinnedAccountID(ctx, c.id), rt, nil
 }
 
 func patchJSONModelAndStream(
@@ -181,6 +102,17 @@ func patchJSONModelAndStream(
 		}
 	}
 	return body
+}
+
+func setExecutorHeaders(req *http.Request, headers http.Header) {
+	for key, values := range headers {
+		for _, value := range values {
+			req.Header.Add(key, value)
+		}
+	}
+	req.Header.Del("Origin")
+	// The internal HTTP middleware also accepts this header as an account selector.
+	req.Header.Set("X-AIStudio-Account", app.PinnedAccountIDFromContext(req.Context()))
 }
 
 func (p *Plugin) buildInternalHTTPRequest(
@@ -281,12 +213,7 @@ func (p *Plugin) buildInternalHTTPRequest(
 	if err != nil {
 		return nil, err
 	}
-	for k, vals := range req.Headers {
-		for _, v := range vals {
-			httpReq.Header.Add(k, v)
-		}
-	}
-	httpReq.Header.Del("Origin")
+	setExecutorHeaders(httpReq, req.Headers)
 	if httpReq.Header.Get("Content-Type") == "" {
 		httpReq.Header.Set("Content-Type", "application/json")
 	}
@@ -299,12 +226,10 @@ func (p *Plugin) handleExecutorExecute(raw []byte) (any, error) {
 		return nil, fmt.Errorf("decode executor.execute request: %w", err)
 	}
 
-	targetModel := resolveExecutorTargetModel(req.Model, req.Payload)
-	reqCtx, rt, accountID, err := p.prepareExecutionContext(p.ctx, targetModel, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
+	reqCtx, rt, err := p.prepareExecutionContext(req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
 	if err != nil {
 		return nil, err
 	}
-	defer p.syncDegradedAccountIfChanged(req.HostCallbackID, rt, accountID)
 
 	httpReq, err := p.buildInternalHTTPRequest(reqCtx, req.ExecutorRequest, false)
 	if err != nil {
@@ -332,8 +257,7 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 		return nil, fmt.Errorf("decode executor.execute_stream request: %w", err)
 	}
 
-	targetModel := resolveExecutorTargetModel(req.Model, req.Payload)
-	reqCtx, rt, accountID, err := p.prepareExecutionContext(p.ctx, targetModel, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
+	reqCtx, rt, err := p.prepareExecutionContext(req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +272,6 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 	// If no StreamID was supplied (e.g. direct unit test call), collect chunks synchronously.
 	if strings.TrimSpace(req.StreamID) == "" || p.hostCall == nil {
 		defer cancelStream()
-		defer p.syncDegradedAccountIfChanged(req.HostCallbackID, rt, accountID)
 		rec := httptest.NewRecorder()
 		rt.PublicHandler().ServeHTTP(rec, httpReq)
 		resp := rec.Result()
@@ -376,7 +299,6 @@ func (p *Plugin) handleExecutorExecuteStream(raw []byte) (any, error) {
 				}
 			}
 			cancelStream()
-			p.syncDegradedAccountIfChanged(req.HostCallbackID, rt, accountID)
 			sw.finishHandler(panicErr)
 		}()
 		rt.PublicHandler().ServeHTTP(sw, httpReq)
@@ -503,12 +425,10 @@ func (p *Plugin) handleExecutorCountTokens(raw []byte) (any, error) {
 		return nil, fmt.Errorf("decode executor.count_tokens request: %w", err)
 	}
 
-	targetModel := resolveExecutorTargetModel(req.Model, req.Payload)
-	reqCtx, rt, accountID, err := p.prepareExecutionContext(p.ctx, targetModel, req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
+	reqCtx, rt, err := p.prepareExecutionContext(req.StorageJSON, req.AuthMetadata, req.AuthAttributes)
 	if err != nil {
 		return nil, err
 	}
-	defer p.syncDegradedAccountIfChanged(req.HostCallbackID, rt, accountID)
 
 	cleanModel := StripModelPrefix(req.Model, p.Config().ModelPrefix)
 	cleanModel = strings.TrimPrefix(cleanModel, "models/")
@@ -581,7 +501,7 @@ func (p *Plugin) handleExecutorCountTokens(raw []byte) (any, error) {
 }
 
 func (p *Plugin) handleExecutorHTTPRequest(raw []byte) (any, error) {
-	var req rpcExecutorHTTPRequest
+	var req pluginapi.ExecutorHTTPRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, fmt.Errorf("decode executor.http_request: %w", err)
 	}
@@ -597,7 +517,9 @@ func (p *Plugin) handleExecutorHTTPRequest(raw []byte) (any, error) {
 	if strings.HasPrefix(targetURL, "/") {
 		targetURL = "http://aistudio2api.local" + targetURL
 	}
-	if parsed, err := url.Parse(targetURL); err == nil {
+	if parsed, err := url.Parse(targetURL); err != nil {
+		return nil, pluginabi.NewError("invalid_request", "invalid request URL", http.StatusBadRequest)
+	} else {
 		cleanPath := path.Clean("/" + parsed.Path)
 		if cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/") {
 			return pluginapi.ExecutorHTTPResponse{
@@ -615,21 +537,15 @@ func (p *Plugin) handleExecutorHTTPRequest(raw []byte) (any, error) {
 		targetURL = u.String()
 	}
 
-	reqCtx, rt, accountID, err := p.prepareExecutionContext(p.ctx, "", req.StorageJSON, req.Metadata, req.Attributes)
+	reqCtx, rt, err := p.prepareExecutionContext(req.StorageJSON, req.Metadata, req.Attributes)
 	if err != nil {
 		return nil, err
 	}
-	defer p.syncDegradedAccountIfChanged(req.HostCallbackID, rt, accountID)
 	httpReq, err := http.NewRequestWithContext(reqCtx, method, targetURL, bytes.NewReader(req.Body))
 	if err != nil {
 		return nil, err
 	}
-	for k, vals := range req.Headers {
-		for _, v := range vals {
-			httpReq.Header.Add(k, v)
-		}
-	}
-	httpReq.Header.Del("Origin")
+	setExecutorHeaders(httpReq, req.Headers)
 
 	rec := httptest.NewRecorder()
 	rt.PublicHandler().ServeHTTP(rec, httpReq)

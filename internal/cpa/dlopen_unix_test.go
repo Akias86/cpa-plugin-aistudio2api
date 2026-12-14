@@ -33,7 +33,7 @@ func TestDynamicLibraryDLOpenABI(t *testing.T) {
 		t.Skipf("shared library not built at %s: %v", dylibPath, err)
 	}
 	tmpDir := t.TempDir()
-	cfgYAML := []byte("data_dir: " + tmpDir + "\nauto_start: false\nsync_auth_files: false\n")
+	cfgYAML := []byte("data_dir: " + tmpDir + "\nauto_start: false\n")
 	payloadBytes, _ := json.Marshal(map[string]any{
 		"schema_version": 10,
 		"config_yaml":    cfgYAML,

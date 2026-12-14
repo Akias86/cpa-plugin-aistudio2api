@@ -1,7 +1,6 @@
 package cpa
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,209 +12,62 @@ import (
 
 const (
 	PluginID      = "aistudio2api"
-	PluginVersion = "1.2.16"
+	PluginVersion = "2.0.0"
 	ProviderID    = "aistudio2api"
 )
 
 // PluginConfig defines the YAML/JSON configuration under plugins.configs.aistudio2api in CLIProxyAPI's config.yaml.
 type PluginConfig struct {
-	DataDir                string        `json:"data_dir" yaml:"data_dir"`
-	AccountsDir            string        `json:"accounts_dir" yaml:"accounts_dir"`
-	Proxy                  string        `json:"proxy" yaml:"proxy"`
-	WAABackend             string        `json:"waa_backend" yaml:"waa_backend"`
-	WarmWorkers            *int          `json:"warm_workers" yaml:"warm_workers"`
-	MaxActiveWorkers       *int          `json:"max_active_workers" yaml:"max_active_workers"`
-	WarmStartupConc        *int          `json:"warm_startup_concurrency" yaml:"warm_startup_concurrency"`
-	PerAccountConcurrency  *int          `json:"per_account_concurrency" yaml:"per_account_concurrency"`
-	UpstreamChannels       []string      `json:"upstream_channels" yaml:"upstream_channels"`
-	ModelChannels          string        `json:"model_channels" yaml:"model_channels"`
-	RoutingStrategy        string        `json:"routing_strategy" yaml:"routing_strategy"`
-	AccountOrder           string        `json:"account_order" yaml:"account_order"`
-	MaxAccountSwitches     *int          `json:"max_account_switches" yaml:"max_account_switches"`
-	AccountSwitchInterval  string        `json:"account_switch_interval" yaml:"account_switch_interval"`
-	MaxQuotaSwitches       string        `json:"max_quota_switches" yaml:"max_quota_switches"`
-	MaxRegenerations       *int          `json:"max_regenerations" yaml:"max_regenerations"`
-	ModelAccounts          string        `json:"model_accounts" yaml:"model_accounts"`
-	ModelAliases           string        `json:"model_aliases" yaml:"model_aliases"`
-	ModelMapping           string        `json:"model_mapping,omitempty" yaml:"model_mapping,omitempty"`
-	BuildNativeNonstream   *bool         `json:"build_native_nonstream" yaml:"build_native_nonstream"`
-	NonstreamKeepalive     *bool         `json:"nonstream_keepalive" yaml:"nonstream_keepalive"`
-	FakeStream             *bool         `json:"fake_stream" yaml:"fake_stream"`
-	StripThoughtSignatures *bool         `json:"strip_thought_signatures" yaml:"strip_thought_signatures"`
-	YouTubeLinks           *bool         `json:"youtube_links" yaml:"youtube_links"`
-	FirstEventHedge        string        `json:"first_event_hedge" yaml:"first_event_hedge"`
-	FirstEventHedgeModels  string        `json:"first_event_hedge_models" yaml:"first_event_hedge_models"`
-	FirstEventTimeout      string        `json:"first_event_timeout" yaml:"first_event_timeout"`
-	SearchModelAliases     *bool         `json:"search_model_aliases" yaml:"search_model_aliases"`
-	DiscoverHiddenModels   *bool         `json:"discover_hidden_models" yaml:"discover_hidden_models"`
-	GoogleSearch           *bool         `json:"google_search" yaml:"google_search"`
-	EnableAssistantModels  *bool         `json:"enable_assistant_models" yaml:"enable_assistant_models"`
-	BuildChatModels        *bool         `json:"build_chat_models" yaml:"build_chat_models"`
-	HideModels             string        `json:"hide_models" yaml:"hide_models"`
-	GenerateContentAccounts string       `json:"generate_content_accounts" yaml:"generate_content_accounts"`
-	ContinuationRewrite    *bool         `json:"continuation_rewrite" yaml:"continuation_rewrite"`
-	ContinuationPrompt     string        `json:"continuation_prompt" yaml:"continuation_prompt"`
-	ReplyTool              *bool         `json:"reply_tool" yaml:"reply_tool"`
-	UserMessageRewrite     string        `json:"user_message_rewrite" yaml:"user_message_rewrite"`
-	ThinkingGuard          *bool         `json:"thinking_guard" yaml:"thinking_guard"`
-	AutoStart              *bool         `json:"auto_start" yaml:"auto_start"`
-	PinExecutorAccount     *bool         `json:"pin_executor_account" yaml:"pin_executor_account"`
-	RouteUnprefixedModels  *bool         `json:"route_unprefixed_models" yaml:"route_unprefixed_models"`
-	SyncAuthFiles          *bool         `json:"sync_auth_files" yaml:"sync_auth_files"`
-	ModelPrefix            string        `json:"model_prefix" yaml:"model_prefix"`
-	AllowedMCPHosts        string        `json:"allowed_mcp_hosts" yaml:"allowed_mcp_hosts"`
-	AllowedWebhookHosts    string        `json:"allowed_webhook_hosts" yaml:"allowed_webhook_hosts"`
-	Options                *PluginConfig `json:"options,omitempty" yaml:"options,omitempty"`
+	DataDir                 string   `json:"data_dir" yaml:"data_dir"`
+	AccountsDir             string   `json:"accounts_dir" yaml:"accounts_dir"`
+	Proxy                   string   `json:"proxy" yaml:"proxy"`
+	WAABackend              string   `json:"waa_backend" yaml:"waa_backend"`
+	WarmWorkers             *int     `json:"warm_workers" yaml:"warm_workers"`
+	MaxActiveWorkers        *int     `json:"max_active_workers" yaml:"max_active_workers"`
+	WarmStartupConc         *int     `json:"warm_startup_concurrency" yaml:"warm_startup_concurrency"`
+	PerAccountConcurrency   *int     `json:"per_account_concurrency" yaml:"per_account_concurrency"`
+	UpstreamChannels        []string `json:"upstream_channels" yaml:"upstream_channels"`
+	ModelChannels           string   `json:"model_channels" yaml:"model_channels"`
+	MaxRegenerations        *int     `json:"max_regenerations" yaml:"max_regenerations"`
+	ModelAliases            string   `json:"model_aliases" yaml:"model_aliases"`
+	ModelMapping            string   `json:"model_mapping,omitempty" yaml:"model_mapping,omitempty"`
+	BuildNativeNonstream    *bool    `json:"build_native_nonstream" yaml:"build_native_nonstream"`
+	NonstreamKeepalive      *bool    `json:"nonstream_keepalive" yaml:"nonstream_keepalive"`
+	FakeStream              *bool    `json:"fake_stream" yaml:"fake_stream"`
+	StripThoughtSignatures  *bool    `json:"strip_thought_signatures" yaml:"strip_thought_signatures"`
+	YouTubeLinks            *bool    `json:"youtube_links" yaml:"youtube_links"`
+	FirstEventHedge         string   `json:"first_event_hedge" yaml:"first_event_hedge"`
+	FirstEventHedgeModels   string   `json:"first_event_hedge_models" yaml:"first_event_hedge_models"`
+	FirstEventTimeout       string   `json:"first_event_timeout" yaml:"first_event_timeout"`
+	SearchModelAliases      *bool    `json:"search_model_aliases" yaml:"search_model_aliases"`
+	DiscoverHiddenModels    *bool    `json:"discover_hidden_models" yaml:"discover_hidden_models"`
+	GoogleSearch            *bool    `json:"google_search" yaml:"google_search"`
+	EnableAssistantModels   *bool    `json:"enable_assistant_models" yaml:"enable_assistant_models"`
+	BuildChatModels         *bool    `json:"build_chat_models" yaml:"build_chat_models"`
+	HideModels              string   `json:"hide_models" yaml:"hide_models"`
+	GenerateContentAccounts string   `json:"generate_content_accounts" yaml:"generate_content_accounts"`
+	ContinuationRewrite     *bool    `json:"continuation_rewrite" yaml:"continuation_rewrite"`
+	ContinuationPrompt      string   `json:"continuation_prompt" yaml:"continuation_prompt"`
+	ReplyTool               *bool    `json:"reply_tool" yaml:"reply_tool"`
+	UserMessageRewrite      string   `json:"user_message_rewrite" yaml:"user_message_rewrite"`
+	ThinkingGuard           *bool    `json:"thinking_guard" yaml:"thinking_guard"`
+	AutoStart               *bool    `json:"auto_start" yaml:"auto_start"`
+	ModelPrefix             string   `json:"model_prefix" yaml:"model_prefix"`
+	AllowedMCPHosts         string   `json:"allowed_mcp_hosts" yaml:"allowed_mcp_hosts"`
+	AllowedWebhookHosts     string   `json:"allowed_webhook_hosts" yaml:"allowed_webhook_hosts"`
 }
 
 func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
-	var pcfg PluginConfig
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed != "" && trimmed != "null" && trimmed != "{}" {
-		if err := yaml.Unmarshal(raw, &pcfg); err != nil {
-			_ = json.Unmarshal(raw, &pcfg)
-		}
-		if pcfg.Options != nil {
-			opt := *pcfg.Options
-			if pcfg.DataDir == "" {
-				pcfg.DataDir = opt.DataDir
-			}
-			if pcfg.AccountsDir == "" {
-				pcfg.AccountsDir = opt.AccountsDir
-			}
-			if pcfg.Proxy == "" {
-				pcfg.Proxy = opt.Proxy
-			}
-			if pcfg.WAABackend == "" {
-				pcfg.WAABackend = opt.WAABackend
-			}
-			if pcfg.WarmWorkers == nil {
-				pcfg.WarmWorkers = opt.WarmWorkers
-			}
-			if pcfg.MaxActiveWorkers == nil {
-				pcfg.MaxActiveWorkers = opt.MaxActiveWorkers
-			}
-			if pcfg.WarmStartupConc == nil {
-				pcfg.WarmStartupConc = opt.WarmStartupConc
-			}
-			if pcfg.PerAccountConcurrency == nil {
-				pcfg.PerAccountConcurrency = opt.PerAccountConcurrency
-			}
-			if len(pcfg.UpstreamChannels) == 0 {
-				pcfg.UpstreamChannels = opt.UpstreamChannels
-			}
-			if pcfg.ModelPrefix == "" {
-				pcfg.ModelPrefix = opt.ModelPrefix
-			}
-			if pcfg.RouteUnprefixedModels == nil {
-				pcfg.RouteUnprefixedModels = opt.RouteUnprefixedModels
-			}
-			if pcfg.SyncAuthFiles == nil {
-				pcfg.SyncAuthFiles = opt.SyncAuthFiles
-			}
-			if pcfg.ModelChannels == "" {
-				pcfg.ModelChannels = opt.ModelChannels
-			}
-			if pcfg.RoutingStrategy == "" {
-				pcfg.RoutingStrategy = opt.RoutingStrategy
-			}
-			if pcfg.AccountOrder == "" {
-				pcfg.AccountOrder = opt.AccountOrder
-			}
-			if pcfg.MaxAccountSwitches == nil {
-				pcfg.MaxAccountSwitches = opt.MaxAccountSwitches
-			}
-			if pcfg.AccountSwitchInterval == "" {
-				pcfg.AccountSwitchInterval = opt.AccountSwitchInterval
-			}
-			if pcfg.MaxQuotaSwitches == "" {
-				pcfg.MaxQuotaSwitches = opt.MaxQuotaSwitches
-			}
-			if pcfg.MaxRegenerations == nil {
-				pcfg.MaxRegenerations = opt.MaxRegenerations
-			}
-			if pcfg.ModelAccounts == "" {
-				pcfg.ModelAccounts = opt.ModelAccounts
-			}
-			if pcfg.ModelAliases == "" {
-				pcfg.ModelAliases = opt.ModelAliases
-			}
-			if pcfg.ModelMapping == "" {
-				pcfg.ModelMapping = opt.ModelMapping
-			}
-			if pcfg.BuildNativeNonstream == nil {
-				pcfg.BuildNativeNonstream = opt.BuildNativeNonstream
-			}
-			if pcfg.NonstreamKeepalive == nil {
-				pcfg.NonstreamKeepalive = opt.NonstreamKeepalive
-			}
-			if pcfg.FakeStream == nil {
-				pcfg.FakeStream = opt.FakeStream
-			}
-			if pcfg.StripThoughtSignatures == nil {
-				pcfg.StripThoughtSignatures = opt.StripThoughtSignatures
-			}
-			if pcfg.YouTubeLinks == nil {
-				pcfg.YouTubeLinks = opt.YouTubeLinks
-			}
-			if pcfg.FirstEventHedge == "" {
-				pcfg.FirstEventHedge = opt.FirstEventHedge
-			}
-			if pcfg.FirstEventHedgeModels == "" {
-				pcfg.FirstEventHedgeModels = opt.FirstEventHedgeModels
-			}
-			if pcfg.FirstEventTimeout == "" {
-				pcfg.FirstEventTimeout = opt.FirstEventTimeout
-			}
-			if pcfg.SearchModelAliases == nil {
-				pcfg.SearchModelAliases = opt.SearchModelAliases
-			}
-			if pcfg.DiscoverHiddenModels == nil {
-				pcfg.DiscoverHiddenModels = opt.DiscoverHiddenModels
-			}
-			if pcfg.GoogleSearch == nil {
-				pcfg.GoogleSearch = opt.GoogleSearch
-			}
-			if pcfg.EnableAssistantModels == nil {
-				pcfg.EnableAssistantModels = opt.EnableAssistantModels
-			}
-			if pcfg.BuildChatModels == nil {
-				pcfg.BuildChatModels = opt.BuildChatModels
-			}
-			if pcfg.HideModels == "" {
-				pcfg.HideModels = opt.HideModels
-			}
-			if pcfg.GenerateContentAccounts == "" {
-				pcfg.GenerateContentAccounts = opt.GenerateContentAccounts
-			}
-			if pcfg.ContinuationRewrite == nil {
-				pcfg.ContinuationRewrite = opt.ContinuationRewrite
-			}
-			if pcfg.ContinuationPrompt == "" {
-				pcfg.ContinuationPrompt = opt.ContinuationPrompt
-			}
-			if pcfg.ReplyTool == nil {
-				pcfg.ReplyTool = opt.ReplyTool
-			}
-			if pcfg.UserMessageRewrite == "" {
-				pcfg.UserMessageRewrite = opt.UserMessageRewrite
-			}
-			if pcfg.ThinkingGuard == nil {
-				pcfg.ThinkingGuard = opt.ThinkingGuard
-			}
-			if pcfg.AutoStart == nil {
-				pcfg.AutoStart = opt.AutoStart
-			}
-			if pcfg.PinExecutorAccount == nil {
-				pcfg.PinExecutorAccount = opt.PinExecutorAccount
-			}
-			if pcfg.AllowedMCPHosts == "" {
-				pcfg.AllowedMCPHosts = opt.AllowedMCPHosts
-			}
-			if pcfg.AllowedWebhookHosts == "" {
-				pcfg.AllowedWebhookHosts = opt.AllowedWebhookHosts
-			}
-		}
+	// Support the legacy options wrapper; explicit top-level values (including false and 0) win.
+	var legacy struct {
+		Options PluginConfig `yaml:"options"`
+	}
+	if err := yaml.Unmarshal(raw, &legacy); err != nil {
+		return PluginConfig{}, config.Config{}, err
+	}
+	pcfg := legacy.Options
+	if err := yaml.Unmarshal(raw, &pcfg); err != nil {
+		return PluginConfig{}, config.Config{}, err
 	}
 
 	dataDir := strings.TrimSpace(pcfg.DataDir)
@@ -252,7 +104,9 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 			accountsDir = filepath.Join(home, accountsDir[2:])
 		}
 	}
-	_ = os.MkdirAll(accountsDir, 0o700)
+	if err := os.MkdirAll(accountsDir, 0o700); err != nil {
+		return PluginConfig{}, config.Config{}, err
+	}
 
 	waaBackend := strings.ToLower(strings.TrimSpace(pcfg.WAABackend))
 	if waaBackend == "" {
@@ -304,37 +158,12 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 	cfg.PerAccountConcurrency = perAccountConc
 	cfg.UpstreamChannels = channels
 	cfg.ModelChannels = strings.TrimSpace(pcfg.ModelChannels)
-	if strategy := strings.TrimSpace(pcfg.RoutingStrategy); strategy == "round-robin" || strategy == "fill-first" {
-		cfg.RoutingStrategy = strategy
-	}
-	cfg.AccountOrder = strings.TrimSpace(pcfg.AccountOrder)
-	if pcfg.MaxAccountSwitches != nil && *pcfg.MaxAccountSwitches >= 0 {
-		cfg.MaxAccountSwitches = *pcfg.MaxAccountSwitches
-	}
-	switchInterval := strings.ToLower(strings.TrimSpace(pcfg.AccountSwitchInterval))
-	if switchInterval == "" {
-		switchInterval = strings.ToLower(strings.TrimSpace(os.Getenv("ACCOUNT_SWITCH_INTERVAL")))
-	}
-	if switchInterval == "" {
-		switchInterval = config.AccountSwitchIntervalOff
-	}
-	if _, err := config.ParseAccountSwitchInterval(switchInterval); err == nil {
-		cfg.AccountSwitchInterval = switchInterval
-	}
-	maxQuotaSwitches := strings.ToLower(strings.TrimSpace(pcfg.MaxQuotaSwitches))
-	if maxQuotaSwitches == "" {
-		maxQuotaSwitches = strings.ToLower(strings.TrimSpace(os.Getenv("MAX_QUOTA_SWITCHES")))
-	}
-	if maxQuotaSwitches == "" {
-		maxQuotaSwitches = config.MaxQuotaSwitchesOff
-	}
-	if _, _, err := config.ParseMaxQuotaSwitches(maxQuotaSwitches); err == nil {
-		cfg.MaxQuotaSwitches = maxQuotaSwitches
-	}
+	// Only CPA can retry a request on another credential.
+	cfg.MaxAccountSwitches = 0
+	cfg.MaxQuotaSwitches = "0"
 	if pcfg.MaxRegenerations != nil && *pcfg.MaxRegenerations >= 0 {
 		cfg.MaxRegenerations = *pcfg.MaxRegenerations
 	}
-	cfg.ModelAccounts = strings.TrimSpace(pcfg.ModelAccounts)
 	aliasesRaw := strings.TrimSpace(pcfg.ModelAliases)
 	if aliasesRaw == "" {
 		aliasesRaw = strings.TrimSpace(pcfg.ModelMapping)

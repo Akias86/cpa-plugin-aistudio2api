@@ -207,7 +207,7 @@ func FindLocalChromeBinary() (string, error) {
 // Login 启动本机 Chrome 无痕窗口引导用户登录 Google AI Studio，并在登录完成后自动拉取 Cookie 与 StorageState
 func (driver *NativeLoginDriver) Login(ctx context.Context, request IsolatedLoginRequest) (IsolatedLoginResult, error) {
 	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
-		return IsolatedLoginResult{}, errors.New("当前服务器无图形桌面环境（缺少 DISPLAY / WAYLAND_DISPLAY），无法弹出本机 Chrome 窗口，请粘贴 Cookie 导入")
+		return IsolatedLoginResult{}, errors.New("当前服务器无图形桌面环境（缺少 DISPLAY / WAYLAND_DISPLAY），无法弹出本机 Chrome 窗口，请在宿主凭证管理中导入 AIStudio2API 凭证 JSON")
 	}
 
 	chromeBin := strings.TrimSpace(driver.chromePath)

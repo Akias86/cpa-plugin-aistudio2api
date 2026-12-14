@@ -39,6 +39,11 @@ func newRuntime(
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	// A cached session is not an authorization to use it. CPA enables accounts as it loads credentials.
+	for _, account := range accounts {
+		account.Config.Enabled = false
+		account.State = aistudio.AccountDisabled
+	}
 	for _, failure := range store.Failures() {
 		requests.log("auth", "WARN", "账户目录无法载入，已跳过", "account", failure.ID, "error", failure.Err)
 	}

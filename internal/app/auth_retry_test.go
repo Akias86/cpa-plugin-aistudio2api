@@ -5,9 +5,51 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/api"
+	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
+
+type browserLoginResult struct{ aistudio.IsolatedLoginResult }
+
+func (r browserLoginResult) Login(context.Context, aistudio.IsolatedLoginRequest) (aistudio.IsolatedLoginResult, error) {
+	return r.IsolatedLoginResult, nil
+}
+
+func TestBrowserReloginAfterAuthRequired(t *testing.T) {
+	cfg := config.Default()
+	cfg.AuthStates, cfg.AutoStart, cfg.Proxy = t.TempDir(), false, "http://127.0.0.1:1"
+	cfg.WAABackend = config.WAABackendSpiderMonkey
+	rt, err := NewPluginRuntime(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	const id = "user@example.com"
+	admin := rt.Manager.currentAdmin().(*runtimeAdmin)
+	for _, v := range []string{"old", "fresh"} {
+		state, err := aistudio.ParseCookieText("SAPISID=" + v + "; __Secure-1PAPISID=two; __Secure-3PAPISID=three; __Secure-1PSID=four")
+		if err != nil {
+			t.Fatal(err)
+		}
+		admin.login = browserLoginResult{aistudio.IsolatedLoginResult{Email: id, StorageState: state}}
+		if _, err := admin.CreateAccount(t.Context(), api.AccountCreateInput{Locale: "en-US", Timezone: "UTC"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if v == "old" {
+			if err := rt.Pool().MarkAuthRequired(id, "expired"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	_, session, status, found := rt.Pool().CredentialSnapshot(id)
+	value, _ := session.CookieValue("SAPISID", "https://aistudio.google.com", time.Time{})
+	if !found || status == aistudio.AccountAuthRequired || value != "fresh" || len(rt.Pool().Status()) != 1 {
+		t.Fatal("login did not replace the expired session")
+	}
+}
 
 // TestAuthRefreshKeepsAccountSource 验证没有 OAuth 续签材料的账户不可续签且认证状态原样保留，重新登录以新登录结果为准
 func TestAuthRefreshKeepsAccountSource(t *testing.T) {

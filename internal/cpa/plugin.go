@@ -10,58 +10,36 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/pluginabi"
 	"github.com/Mag1cFall/AIStudio2API/internal/pluginapi"
 	"github.com/Mag1cFall/AIStudio2API/internal/waa/mozjs"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 type HostCallFunc func(method string, payload []byte) ([]byte, error)
 
 type Plugin struct {
-	mu              sync.RWMutex
-	ctx             context.Context
-	cancel          context.CancelFunc
-	pluginCfg       PluginConfig
-	appCfg          config.Config
-	modelMappings   []config.ModelAlias
-	runtime         *app.PluginRuntime
-	hostCall        HostCallFunc
-	loginStateMu    sync.Mutex
-	loginStates     map[string]*loginSessionState
-	excludedMu      sync.RWMutex
-	accountExcluded map[string][]string
-	hostExcluded    map[string][]string
-	hostAliases     map[string][]pluginapi.ModelAlias
-	hostAuthDir     string
-	chromeLogin     sync.Mutex
-	unhealthySyncMu sync.Mutex
-	unhealthySynced map[string]string
-	serviceStopped  atomic.Bool
-	shuttingDown    atomic.Bool
-	lastRegisterNs  atomic.Int64
-}
-
-type loginSessionState struct {
-	CreatedAt       time.Time
-	InitialAccounts map[string]struct{}
-	Provider        string
-	Done            bool
-	Account         *api.AdminAccount
-	ErrorMessage    string
+	mu             sync.RWMutex
+	ctx            context.Context
+	cancel         context.CancelFunc
+	pluginCfg      PluginConfig
+	appCfg         config.Config
+	modelMappings  []config.ModelAlias
+	runtime        *app.PluginRuntime
+	hostCall       HostCallFunc
+	loginStateMu   sync.Mutex
+	loginSession   *loginSession
+	credentialMu   sync.Mutex
+	hostAliases    map[string][]pluginapi.ModelAlias
+	serviceStopped atomic.Bool
+	shuttingDown   atomic.Bool
 }
 
 func NewPlugin(hostCall HostCallFunc) *Plugin {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Plugin{
-		ctx:             ctx,
-		cancel:          cancel,
-		hostCall:        hostCall,
-		loginStates:     make(map[string]*loginSessionState),
-		accountExcluded: make(map[string][]string),
-		unhealthySynced: make(map[string]string),
+		ctx:      ctx,
+		cancel:   cancel,
+		hostCall: hostCall,
 	}
 }
 
@@ -69,40 +47,6 @@ func (p *Plugin) SetHostCall(fn HostCallFunc) {
 	p.mu.Lock()
 	p.hostCall = fn
 	p.mu.Unlock()
-}
-
-func (p *Plugin) updateHostConfig(host pluginapi.HostConfigSummary) {
-	if len(host.ExcludedModels) > 0 {
-		p.setHostExcludedModels(host.ExcludedModels)
-	}
-	if len(host.OAuthModelAlias) > 0 {
-		p.setHostModelAliases(host.OAuthModelAlias)
-	}
-	authDir := strings.TrimSpace(host.AuthDir)
-	if strings.HasPrefix(authDir, "~/") {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			authDir = filepath.Join(home, authDir[2:])
-		}
-	}
-	if authDir != "" {
-		p.excludedMu.Lock()
-		p.hostAuthDir = authDir
-		p.excludedMu.Unlock()
-	}
-}
-
-func (p *Plugin) resolveHostAuthDir() string {
-	p.excludedMu.RLock()
-	dir := p.hostAuthDir
-	p.excludedMu.RUnlock()
-	if dir != "" {
-		return dir
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return ""
-	}
-	return filepath.Join(home, ".cli-proxy-api")
 }
 
 func (p *Plugin) Runtime() (*app.PluginRuntime, error) {
@@ -194,10 +138,8 @@ type rpcCapabilities struct {
 
 func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 	switch method {
-	case pluginabi.MethodPluginRegister:
+	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure, "plugin.reload":
 		return p.handleRegister(raw)
-	case pluginabi.MethodPluginReconfigure, "plugin.reload":
-		return p.handleReload(raw)
 	case pluginabi.MethodPluginQuiesce:
 		return p.handleQuiesce()
 	case pluginabi.MethodPluginShutdown:
@@ -235,11 +177,7 @@ func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 	case pluginabi.MethodExecutorHTTPRequest:
 		return p.handleExecutorHTTPRequest(raw)
 
-	// Scheduler & Request Lifecycle & Quota
-	case pluginabi.MethodSchedulerPick:
-		return p.handleSchedulerPick(raw)
-	case pluginabi.MethodRequestComplete:
-		return p.handleRequestComplete(raw)
+	// Quota
 	case pluginabi.MethodQuotaIdentifier:
 		return p.handleQuotaIdentifier()
 	case pluginabi.MethodQuotaDescribe:
@@ -249,16 +187,11 @@ func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 	case pluginabi.MethodQuotaReset:
 		return p.handleQuotaReset(raw)
 
-	// CLI & Management API
+	// CLI
 	case pluginabi.MethodCommandLineRegister:
 		return p.handleCLIRegister()
 	case pluginabi.MethodCommandLineExecute:
 		return p.handleCLIRun(raw)
-	case pluginabi.MethodManagementRegister:
-		return p.handleManagementRegister()
-	case pluginabi.MethodManagementHandle:
-		return p.handleManagementHandle(raw)
-
 	default:
 		return nil, pluginabi.NewError("unsupported_method", fmt.Sprintf("unsupported plugin method %s", method), 501)
 	}
@@ -267,9 +200,11 @@ func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 func (p *Plugin) handleRegister(raw []byte) (any, error) {
 	var req rpcLifecycleRequest
 	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &req)
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
 	}
-	if err := p.applyConfig(req.ConfigYAML, false); err != nil {
+	if err := p.applyConfig(req.ConfigYAML); err != nil {
 		return nil, err
 	}
 	return p.registrationPayload(), nil
@@ -281,8 +216,8 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 		Metadata: pluginapi.Metadata{
 			Name:             PluginID,
 			Version:          PluginVersion,
-			Author:           "jianli9158 (Upstream: Mag1cFall)",
-			GitHubRepository: "https://github.com/jianli9158/cpa-plugin-aistudio2api",
+			Author:           "Akias86",
+			GitHubRepository: "https://github.com/Akias86/cpa-plugin-aistudio2api",
 			Logo:             "https://www.gstatic.com/lamda/images/gemini_sparkle_v002_d4735304ff6292a690345.svg",
 			ConfigFields: []pluginapi.ConfigField{
 				{
@@ -296,13 +231,13 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Name:        "data_dir",
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     "~/.aistudio2api",
-					Description: "存放 AI Studio 账户凭据、WAA 解释器缓存与模型目录的数据目录",
+					Description: "存放 AI Studio 会话缓存、WAA 解释器缓存与模型目录的数据目录",
 				},
 				{
 					Name:        "proxy",
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     "",
-					Description: "可选的 HTTP/SOCKS5 代理地址，用于 Google AI Studio 上游流量",
+					Description: "默认 HTTP/SOCKS5 代理；单个账号的代理请在宿主凭证管理中设置",
 				},
 				{
 					Name:        "warm_workers",
@@ -323,22 +258,10 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Description: "每个 AI Studio 账户的最大并发生成请求数",
 				},
 				{
-					Name:        "route_unprefixed_models",
-					Type:        pluginapi.ConfigFieldTypeBoolean,
-					Default:     true,
-					Description: "存在可用账户时自动路由无前缀的 AI Studio 模型（Playground 与 Build 通道）",
-				},
-				{
 					Name:        "enable_assistant_models",
 					Type:        pluginapi.ConfigFieldTypeBoolean,
 					Default:     false,
 					Description: "是否启用高风控的 -build 写代码助手模型（Google 对频繁代码/命令操作的 Applet 易触发封禁限制，默认禁用）",
-				},
-				{
-					Name:        "sync_auth_files",
-					Type:        pluginapi.ConfigFieldTypeBoolean,
-					Default:     true,
-					Description: "自动将导入的 AI Studio 账户凭据同步至 CLIProxyAPI 凭据目录",
 				},
 				{
 					Name:        "max_regenerations",
@@ -351,24 +274,6 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Type:        pluginapi.ConfigFieldTypeBoolean,
 					Default:     false,
 					Description: "伪流式响应：在上游生成完整响应后，再以流式事件分块推送给客户端",
-				},
-				{
-					Name:        "model_aliases",
-					Type:        pluginapi.ConfigFieldTypeString,
-					Default:     "",
-					Description: "英文逗号分隔的模型别名映射（例如 my-pro:gemini-3.1-pro-preview,my-flash:gemini-3.8-flash）",
-				},
-				{
-					Name:        "account_order",
-					Type:        pluginapi.ConfigFieldTypeString,
-					Default:     "",
-					Description: "fill-first 策略下优先选用的账户顺序（英文逗号或空格分隔的账户邮箱 ID）",
-				},
-				{
-					Name:        "model_accounts",
-					Type:        pluginapi.ConfigFieldTypeString,
-					Default:     "",
-					Description: "英文逗号分隔的模型绑定账户映射（例如 gemini-3.1-pro-preview:a@gmail.com|b@gmail.com）",
 				},
 				{
 					Name:        "allowed_mcp_hosts",
@@ -386,7 +291,7 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Name:        "first_event_timeout",
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     "off",
-					Description: "单次尝试等待上游首个事件的超时时间（off 表示不限制，或填写正整数秒，如 30；超时后自动换号重试）",
+					Description: "单次尝试等待上游首个事件的超时时间（off 表示不限制，或填写正整数秒，如 30；由宿主决定是否换号重试）",
 				},
 				{
 					Name:        "reply_tool",
@@ -408,18 +313,6 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Description: "For SillyTavern：引导思考阶段保持简洁抽象不复述敏感词并将思考上限收敛到低档，减轻思考阶段触发过滤截断",
 				},
 				{
-					Name:        "account_switch_interval",
-					Type:        pluginapi.ConfigFieldTypeString,
-					Default:     "off",
-					Description: "同一请求内换号前的最短等待间隔（off 表示立即换号，或填写正整数秒，如 3）",
-				},
-				{
-					Name:        "max_quota_switches",
-					Type:        pluginapi.ConfigFieldTypeString,
-					Default:     "off",
-					Description: "同一请求因额度耗尽触发换号的最大次数上限（off 表示不限制，0 表示不换号，或填写正整数）",
-				},
-				{
 					Name:        "hide_models",
 					Type:        pluginapi.ConfigFieldTypeString,
 					Default:     "",
@@ -436,7 +329,7 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 		Capabilities: rpcCapabilities{
 			ModelProvider:      true,
 			AuthProvider:       true,
-			Scheduler:          true,
+			Scheduler:          false,
 			ModelRouter:        true,
 			Executor:           true,
 			ExecutorModelScope: pluginapi.ExecutorModelScopeOAuth,
@@ -454,24 +347,13 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 			},
 			RequestLifecyclePlugin: false,
 			CommandLinePlugin:      true,
-			ManagementAPI:          true,
+			ManagementAPI:          false,
 			QuotaProvider:          true,
 		},
 	}
 }
 
-func (p *Plugin) handleReload(raw []byte) (any, error) {
-	var req rpcLifecycleRequest
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &req)
-	}
-	if err := p.applyConfig(req.ConfigYAML, true); err != nil {
-		return nil, err
-	}
-	return p.registrationPayload(), nil
-}
-
-func (p *Plugin) applyConfig(configYAML []byte, isReload bool) error {
+func (p *Plugin) applyConfig(configYAML []byte) error {
 	pcfg, cfg, err := ParsePluginConfig(configYAML)
 	if err != nil {
 		return err
@@ -481,7 +363,6 @@ func (p *Plugin) applyConfig(configYAML []byte, isReload bool) error {
 	p.pluginCfg = pcfg
 	p.appCfg = cfg
 	p.modelMappings, _ = config.ParseModelMapping(cfg.ModelMapping)
-	p.lastRegisterNs.Store(time.Now().UnixNano())
 	p.serviceStopped.Store(false)
 	rt := p.runtime
 	if rt == nil {
@@ -497,9 +378,6 @@ func (p *Plugin) applyConfig(configYAML []byte, isReload bool) error {
 		rt.ApplyLiveConfig(cfg)
 	}
 	p.mu.Unlock()
-	if boolOrDefault(pcfg.SyncAuthFiles, true) && rt != nil && !p.serviceStopped.Load() {
-		p.setHostAuthFilesDisabled(rt, false)
-	}
 	return nil
 }
 
@@ -507,13 +385,10 @@ func (p *Plugin) handleQuiesce() (any, error) {
 	p.serviceStopped.Store(true)
 	p.mu.RLock()
 	rt := p.runtime
-	syncAuth := boolOrDefault(p.pluginCfg.SyncAuthFiles, true)
+	ctx := p.ctx
 	p.mu.RUnlock()
 	if rt != nil {
-		_, _ = rt.Admin.StopService(p.ctx)
-	}
-	if syncAuth && rt != nil {
-		p.setHostAuthFilesDisabled(rt, true)
+		_, _ = rt.Admin.StopService(ctx)
 	}
 	return struct{}{}, nil
 }
@@ -523,34 +398,22 @@ func (p *Plugin) handleShutdown() (any, error) {
 	p.serviceStopped.Store(true)
 	p.mu.Lock()
 	rt := p.runtime
-	syncAuth := boolOrDefault(p.pluginCfg.SyncAuthFiles, true)
+	p.hostAliases = nil
 	p.runtime = nil
 	p.modelMappings = nil
 	cancel := p.cancel
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.mu.Unlock()
 	p.loginStateMu.Lock()
-	clear(p.loginStates)
+	p.loginSession = nil
 	p.loginStateMu.Unlock()
-	p.excludedMu.Lock()
-	clear(p.accountExcluded)
-	clear(p.hostExcluded)
-	clear(p.hostAliases)
-	p.hostAuthDir = ""
-	p.excludedMu.Unlock()
-	p.unhealthySyncMu.Lock()
-	clear(p.unhealthySynced)
-	p.unhealthySyncMu.Unlock()
-	if syncAuth && rt != nil {
-		p.setHostAuthFilesDisabled(rt, true)
+	if cancel != nil {
+		cancel()
 	}
 	if rt != nil {
 		_ = rt.Close()
 	}
 	mozjs.ClearStencilCache()
-	if cancel != nil {
-		cancel()
-	}
 	return struct{}{}, nil
 }
 

@@ -5,26 +5,16 @@ import (
 	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
-	"github.com/Mag1cFall/AIStudio2API/internal/pluginapi"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
+	"github.com/Mag1cFall/AIStudio2API/internal/pluginapi"
 )
-
-type rpcAuthModelRequest struct {
-	pluginapi.AuthModelRequest
-	HostCallbackID string `json:"host_callback_id,omitempty"`
-}
-
-type rpcModelRouteRequest struct {
-	pluginapi.ModelRouteRequest
-	HostCallbackID string `json:"host_callback_id,omitempty"`
-}
 
 func (p *Plugin) handleModelStatic(raw []byte) (any, error) {
 	var req pluginapi.StaticModelRequest
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &req)
 	}
-	p.updateHostConfig(req.Host)
+	p.setHostModelAliases(req.Host.OAuthModelAlias)
 	models := p.collectCatalogModels()
 	return pluginapi.ModelResponse{
 		Provider: ProviderID,
@@ -33,54 +23,36 @@ func (p *Plugin) handleModelStatic(raw []byte) (any, error) {
 }
 
 func (p *Plugin) handleModelForAuth(raw []byte) (any, error) {
-	var req rpcAuthModelRequest
+	var req pluginapi.AuthModelRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	p.updateHostConfig(req.Host)
 	if !isAIStudioProvider(req.AuthProvider) {
-		var payload AuthFilePayload
-		if len(req.StorageJSON) > 0 {
-			_ = json.Unmarshal(req.StorageJSON, &payload)
-		}
-		if !isAIStudioProvider(payload.Type) && !isAIStudioProvider(payload.Provider) {
+		var header struct{ Type, Provider string }
+		_ = json.Unmarshal(req.StorageJSON, &header)
+		if !isAIStudioProvider(header.Type) && !isAIStudioProvider(header.Provider) {
 			return pluginapi.ModelResponse{}, nil
 		}
 	}
-
-	var payload AuthFilePayload
-	if len(req.StorageJSON) > 0 {
-		_ = json.Unmarshal(req.StorageJSON, &payload)
+	p.setHostModelAliases(req.Host.OAuthModelAlias)
+	c, err := decodeCredential(req.StorageJSON, req.Metadata, req.Attributes)
+	if err != nil {
+		return nil, err
 	}
-	accID := extractAccountIDFromAuth(req.StorageJSON, req.Metadata, req.Attributes)
-	p.setAccountExcludedModels(accID, extractExcludedModelsFromReq(req.StorageJSON, req.Metadata, req.Attributes))
-
-	var authUpdate pluginapi.AuthData
-	if state, ok := extractStorageStateFromPayload(req.StorageJSON, payload); ok {
-		if rt, err := p.Runtime(); err == nil {
-			if acc, err := p.upsertAccountInRuntime(p.ctx, rt, accID, payload, state, false); err == nil && acc.ID != "" {
-				accID = strings.ToLower(strings.TrimSpace(acc.ID))
-				p.setAccountExcludedModels(accID, extractExcludedModelsFromReq(req.StorageJSON, req.Metadata, req.Attributes))
-				curTier, _ := req.Metadata["tier"].(string)
-				curState, _ := req.Metadata["state"].(string)
-				if strings.TrimSpace(curTier) != string(acc.BenefitTier) || strings.TrimSpace(curState) != string(acc.State) {
-					if updated, err := p.buildAuthDataForAccountWithExisting(rt, acc, req.StorageJSON, req.Metadata, req.Attributes); err == nil {
-						if req.AuthID != "" {
-							updated.ID = req.AuthID
-						}
-						authUpdate = updated
-					}
-				}
-			}
+	if len(req.StorageJSON) > 0 {
+		rt, err := p.Runtime()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.applyCredential(p.pluginCtx(), rt, &c); err != nil {
+			return nil, err
 		}
 	}
-
-	models := p.collectCatalogModelsForAccount(accID)
-	return pluginapi.ModelResponse{
-		Provider:   ProviderID,
-		Models:     models,
-		AuthUpdate: authUpdate,
-	}, nil
+	if c.disabled() || c.id == "" {
+		return pluginapi.ModelResponse{Provider: ProviderID}, nil
+	}
+	// CPA applies per-credential exclusions, prefixes and aliases after discovery.
+	return pluginapi.ModelResponse{Provider: ProviderID, Models: p.collectCatalogModelsForAccount(c.id)}, nil
 }
 
 func hasAIStudioProvider(providers []string) bool {
@@ -93,136 +65,22 @@ func hasAIStudioProvider(providers []string) bool {
 }
 
 func (p *Plugin) handleModelRoute(raw []byte) (any, error) {
-	var req rpcModelRouteRequest
+	var req pluginapi.ModelRouteRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
 	model := strings.TrimSpace(req.RequestedModel)
-	if model == "" || p.serviceStopped.Load() {
-		return pluginapi.ModelRouteResponse{Handled: false}, nil
+	if p.serviceStopped.Load() || !hasAIStudioProvider(req.AvailableProviders) || p.hasHostModelAlias(model) {
+		return pluginapi.ModelRouteResponse{}, nil
 	}
-
-	targetKind := pluginapi.ModelRouteTargetSelf
-	target := PluginID
-	if hasAIStudioProvider(req.AvailableProviders) {
-		// When the host already configured an oauth.model-alias entry matching this
-		// model (e.g. name: gemini-4-argon, alias: AIStudio/gemini-4-argon), defer
-		// directly to the host so GlobalModelRegistry + AuthManager + SessionAffinitySelector
-		// match the registered alias without stripping it to an unregistered base name.
-		if p.hasHostModelAlias(model) {
-			return pluginapi.ModelRouteResponse{Handled: false}, nil
-		}
-		targetKind = pluginapi.ModelRouteTargetProvider
-		target = ProviderID
+	// Only rewrite the legacy explicit prefix. Never route around CPA's OAuth selector.
+	clean := StripModelPrefix(model, p.Config().ModelPrefix)
+	if clean == "" || clean == model || p.isModelHidden(clean) {
+		return pluginapi.ModelRouteResponse{}, nil
 	}
-
-	prefix := strings.TrimSpace(p.Config().ModelPrefix)
-	if prefix == "" {
-		prefix = "aistudio/"
-	}
-
-	lowerModel := strings.ToLower(model)
-	for _, pfx := range []string{strings.ToLower(prefix), "aistudio/", "aistudio2api/"} {
-		if pfx != "" && strings.HasPrefix(lowerModel, pfx) {
-			clean := strings.TrimSpace(model[len(pfx):])
-			if clean == "" {
-				continue
-			}
-			if mapped := p.resolveConfiguredModelMapping(clean); mapped != "" {
-				clean = mapped
-			}
-			return pluginapi.ModelRouteResponse{
-				Handled:     true,
-				TargetKind:  targetKind,
-				Target:      target,
-				TargetModel: clean,
-				Reason:      "routed prefixed AI Studio model to aistudio2api",
-			}, nil
-		}
-	}
-
-	if mapped := p.resolveConfiguredModelMapping(model); mapped != "" && !strings.EqualFold(mapped, model) {
-		if !p.isModelExcluded(mapped) && !p.isModelExcluded(model) && !p.isModelHidden(mapped) {
-			return pluginapi.ModelRouteResponse{
-				Handled:     true,
-				TargetKind:  targetKind,
-				Target:      target,
-				TargetModel: mapped,
-				Reason:      "routed mapped AI Studio model alias to aistudio2api",
-			}, nil
-		}
-	}
-
-	// When CLIProxyAPI's GlobalModelRegistry has already resolved candidate providers
-	// for an unprefixed model (via ModelsForAuth after applying excluded_models and
-	// oauth.model-alias), let the host route natively across available providers
-	// without hijacking other providers or bypassing credential exclusions.
-	if len(req.AvailableProviders) > 0 {
-		return pluginapi.ModelRouteResponse{Handled: false}, nil
-	}
-
-	cfg := p.Config()
-	routeUnprefixed := boolOrDefault(cfg.RouteUnprefixedModels, true)
-	if routeUnprefixed && p.isKnownModel(model) && !p.isModelExcluded(model) {
-		return pluginapi.ModelRouteResponse{
-			Handled:     true,
-			TargetKind:  pluginapi.ModelRouteTargetSelf,
-			Target:      PluginID,
-			TargetModel: model,
-			Reason:      "routed AI Studio model to aistudio2api",
-		}, nil
-	}
-
-	return pluginapi.ModelRouteResponse{Handled: false}, nil
-}
-
-func (p *Plugin) hasReadyAccount() bool {
-	if p.serviceStopped.Load() {
-		return false
-	}
-	rt, err := p.Runtime()
-	if err != nil {
-		return false
-	}
-	return len(rt.Pool().EnabledAccounts()) > 0
-}
-
-func (p *Plugin) isKnownModel(modelID string) bool {
-	clean := StripModelPrefix(modelID, p.Config().ModelPrefix)
-	clean = strings.TrimPrefix(clean, "models/")
-	if clean == "" {
-		return false
-	}
-	p.mu.RLock()
-	mappings := p.modelMappings
-	rt := p.runtime
-	p.mu.RUnlock()
-	for _, item := range mappings {
-		if strings.EqualFold(item.Alias, clean) && item.Model != "" {
-			clean = strings.TrimPrefix(item.Model, "models/")
-			break
-		}
-	}
-	clean = strings.TrimSuffix(clean, "-search")
-	if base, _, err := aistudio.ApplyModelSuffix(clean, aistudio.GenerationConfig{}); err == nil && base != "" {
-		clean = base
-	}
-	clean = strings.TrimSuffix(clean, "-search")
-	if base, _, err := aistudio.ApplyModelSuffix(clean, aistudio.GenerationConfig{}); err == nil && base != "" {
-		clean = base
-	}
-	if rt != nil {
-		if canon := rt.Pool().CanonicalModelID(clean); canon != "" {
-			clean = strings.TrimPrefix(canon, "models/")
-		}
-	}
-	for _, m := range p.collectRawCatalogModels("") {
-		id := strings.TrimPrefix(strings.TrimSpace(m.ID), "models/")
-		if strings.EqualFold(id, clean) || strings.EqualFold(id, strings.TrimSuffix(clean, "-search")) {
-			return true
-		}
-	}
-	return false
+	return pluginapi.ModelRouteResponse{
+		Handled: true, TargetKind: pluginapi.ModelRouteTargetProvider, Target: ProviderID, TargetModel: clean,
+	}, nil
 }
 
 func StripModelPrefix(model string, configuredPrefix string) string {
@@ -363,8 +221,8 @@ func (p *Plugin) collectRawCatalogModels(accountID string) []aistudio.Model {
 	rt, err := p.Runtime()
 	if err == nil {
 		if accountID != "" {
-			if acc, ok := rt.Pool().AccountByID(accountID); ok && acc != nil && len(acc.Models) > 0 {
-				models := filterVisibleModels(acc.Models, allowAssistant, hidden)
+			if catalog := rt.Pool().AccountModels(accountID); len(catalog) > 0 {
+				models := filterVisibleModels(catalog, allowAssistant, hidden)
 				if rt.Pool().BuildEnabled() {
 					if cached := filterVisibleModels(rt.CachedModels(), allowAssistant, hidden); len(cached) > 0 {
 						models = mergeRawModels(models, cached)
@@ -373,7 +231,7 @@ func (p *Plugin) collectRawCatalogModels(accountID string) []aistudio.Model {
 				return models
 			}
 		}
-		if models, err := rt.Admin.CatalogModels(p.ctx); err == nil && len(models) > 0 {
+		if models, err := rt.Admin.CatalogModels(p.pluginCtx()); err == nil && len(models) > 0 {
 			return filterVisibleModels(models, allowAssistant, hidden)
 		}
 		if cached := filterVisibleModels(rt.CachedModels(), allowAssistant, hidden); len(cached) > 0 {
@@ -551,135 +409,10 @@ func defaultFallbackModels() []aistudio.Model {
 	}
 }
 
-func (p *Plugin) resolveConfiguredModelMapping(modelID string) string {
-	clean := strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
-	if clean == "" {
-		return ""
-	}
-	for _, item := range p.cachedModelMappings() {
-		if strings.EqualFold(strings.TrimSpace(item.Alias), clean) && strings.TrimSpace(item.Model) != "" {
-			return strings.TrimPrefix(strings.TrimSpace(item.Model), "models/")
-		}
-	}
-	return ""
-}
-
-func (p *Plugin) setAccountExcludedModels(accountID string, patterns []string) {
-	accountID = strings.ToLower(strings.TrimSpace(accountID))
-	if accountID == "" {
-		return
-	}
-	cleaned := make([]string, 0, len(patterns))
-	for _, pat := range patterns {
-		if s := strings.ToLower(strings.TrimSpace(pat)); s != "" {
-			cleaned = append(cleaned, s)
-		}
-	}
-	p.excludedMu.Lock()
-	if len(cleaned) == 0 {
-		delete(p.accountExcluded, accountID)
-	} else {
-		p.accountExcluded[accountID] = cleaned
-	}
-	p.excludedMu.Unlock()
-}
-
-func extractExcludedModelsFromReq(storageJSON []byte, metadata map[string]any, attributes map[string]string) []string {
-	if list := extractExcludedModelsList(metadata, attributes); len(list) > 0 {
-		return list
-	}
-	if len(storageJSON) > 0 {
-		var doc map[string]any
-		if json.Unmarshal(storageJSON, &doc) == nil {
-			return extractExcludedModelsList(doc, nil)
-		}
-	}
-	return nil
-}
-
-func extractExcludedModelsList(metadata map[string]any, attributes map[string]string) []string {
-	for _, key := range []string{"excluded_models", "excluded-models"} {
-		if metadata != nil {
-			if raw, ok := metadata[key]; ok && raw != nil {
-				switch v := raw.(type) {
-				case string:
-					parts := strings.Split(v, ",")
-					out := make([]string, 0, len(parts))
-					for _, part := range parts {
-						if s := strings.TrimSpace(part); s != "" {
-							out = append(out, s)
-						}
-					}
-					if len(out) > 0 {
-						return out
-					}
-				case []string:
-					out := make([]string, 0, len(v))
-					for _, item := range v {
-						if s := strings.TrimSpace(item); s != "" {
-							out = append(out, s)
-						}
-					}
-					if len(out) > 0 {
-						return out
-					}
-				case []any:
-					out := make([]string, 0, len(v))
-					for _, item := range v {
-						if str, ok := item.(string); ok && strings.TrimSpace(str) != "" {
-							out = append(out, strings.TrimSpace(str))
-						}
-					}
-					if len(out) > 0 {
-						return out
-					}
-				}
-			}
-		}
-		if attributes != nil {
-			if raw := strings.TrimSpace(attributes[key]); raw != "" {
-				parts := strings.Split(raw, ",")
-				out := make([]string, 0, len(parts))
-				for _, part := range parts {
-					if s := strings.TrimSpace(part); s != "" {
-						out = append(out, s)
-					}
-				}
-				if len(out) > 0 {
-					return out
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func (p *Plugin) setHostExcludedModels(hostExcluded map[string][]string) {
-	if len(hostExcluded) == 0 {
-		return
-	}
-	cloned := make(map[string][]string, len(hostExcluded))
-	for k, v := range hostExcluded {
-		cloned[strings.ToLower(strings.TrimSpace(k))] = append([]string(nil), v...)
-	}
-	p.excludedMu.Lock()
-	p.hostExcluded = cloned
-	p.excludedMu.Unlock()
-}
-
-func (p *Plugin) setHostModelAliases(hostAliases map[string][]pluginapi.ModelAlias) {
-	p.excludedMu.Lock()
-	if len(hostAliases) == 0 {
-		p.hostAliases = nil
-		p.excludedMu.Unlock()
-		return
-	}
-	cloned := make(map[string][]pluginapi.ModelAlias, len(hostAliases))
-	for k, v := range hostAliases {
-		cloned[strings.ToLower(strings.TrimSpace(k))] = append([]pluginapi.ModelAlias(nil), v...)
-	}
-	p.hostAliases = cloned
-	p.excludedMu.Unlock()
+func (p *Plugin) setHostModelAliases(aliases map[string][]pluginapi.ModelAlias) {
+	p.mu.Lock()
+	p.hostAliases = aliases
+	p.mu.Unlock()
 }
 
 func stripOptionalThinkingSuffix(model string) string {
@@ -696,8 +429,8 @@ func (p *Plugin) hasHostModelAlias(requestedModel string) bool {
 		return false
 	}
 	baseRequested := stripOptionalThinkingSuffix(requestedModel)
-	p.excludedMu.RLock()
-	defer p.excludedMu.RUnlock()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	for _, key := range []string{ProviderID, "aistudio", "google-aistudio"} {
 		for _, entry := range p.hostAliases[key] {
 			alias := strings.TrimSpace(entry.Alias)
@@ -707,115 +440,6 @@ func (p *Plugin) hasHostModelAlias(requestedModel string) bool {
 		}
 	}
 	return false
-}
-
-func (p *Plugin) isModelExcluded(modelID string) bool {
-	clean := strings.ToLower(strings.TrimPrefix(StripModelPrefix(modelID, p.Config().ModelPrefix), "models/"))
-	if clean == "" {
-		return false
-	}
-	var globalRules []string
-	p.excludedMu.RLock()
-	for _, key := range []string{ProviderID, "aistudio", "google-aistudio"} {
-		if rules, ok := p.hostExcluded[key]; ok && len(rules) > 0 {
-			globalRules = append(globalRules, rules...)
-		}
-	}
-	var allAccountRules [][]string
-	for _, rules := range p.accountExcluded {
-		if len(rules) > 0 {
-			allAccountRules = append(allAccountRules, append([]string(nil), rules...))
-		}
-	}
-	p.excludedMu.RUnlock()
-	rt, err := p.Runtime()
-	if err == nil && rt != nil {
-		accounts, aErr := rt.Admin.Accounts(p.ctx)
-		if aErr == nil && len(accounts) > 0 {
-			enabledCount := 0
-			excludedCount := 0
-			p.excludedMu.RLock()
-			for _, acc := range accounts {
-				if !acc.Enabled {
-					continue
-				}
-				enabledCount++
-				accID := strings.ToLower(strings.TrimSpace(acc.ID))
-				rules := p.accountExcluded[accID]
-				if len(rules) == 0 {
-					rules = globalRules
-				}
-				if matchesAnyModelPattern(clean, rules) {
-					excludedCount++
-				}
-			}
-			p.excludedMu.RUnlock()
-			if enabledCount > 0 {
-				return excludedCount == enabledCount
-			}
-		}
-	}
-	if len(allAccountRules) > 0 {
-		excludedCount := 0
-		for _, rules := range allAccountRules {
-			if matchesAnyModelPattern(clean, rules) {
-				excludedCount++
-			}
-		}
-		return excludedCount == len(allAccountRules)
-	}
-	return matchesAnyModelPattern(clean, globalRules)
-}
-
-func matchesAnyModelPattern(modelID string, patterns []string) bool {
-	modelID = strings.ToLower(strings.TrimSpace(modelID))
-	if modelID == "" || len(patterns) == 0 {
-		return false
-	}
-	for _, rawPat := range patterns {
-		pat := strings.ToLower(strings.TrimSpace(rawPat))
-		if pat == "" {
-			continue
-		}
-		if matchModelWildcard(pat, modelID) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchModelWildcard(pattern, value string) bool {
-	if pattern == "" {
-		return false
-	}
-	if !strings.Contains(pattern, "*") {
-		return pattern == value
-	}
-	parts := strings.Split(pattern, "*")
-	if prefix := parts[0]; prefix != "" {
-		if !strings.HasPrefix(value, prefix) {
-			return false
-		}
-		value = value[len(prefix):]
-	}
-	if suffix := parts[len(parts)-1]; suffix != "" {
-		if !strings.HasSuffix(value, suffix) {
-			return false
-		}
-		value = value[:len(value)-len(suffix)]
-	}
-	for i := 1; i < len(parts)-1; i++ {
-		seg := parts[i]
-		if seg == "" {
-			continue
-		}
-		idx := strings.Index(value, seg)
-		if idx < 0 {
-			return false
-		}
-		value = value[idx+len(seg):]
-	}
-	return true
 }
 
 func resolveAIStudioDisplayName(m aistudio.Model, id string) string {

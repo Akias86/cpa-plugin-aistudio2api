@@ -1,4 +1,4 @@
-# cpa-plugin-aistudio2api (AIStudio2API for CLIProxyAPI)
+# AIStudio2API Native · CLIProxyAPI 插件
 
 <p align="center">
   <strong>简体中文</strong> | <a href="./README_EN.md">English</a>
@@ -29,16 +29,9 @@
   - **Playground 通道**（`MakerSuiteService/GenerateContent`）：支持 `gemini-3.8-flash`、`gemini-4-argon`、`gemini-2.5-pro`、`gemini-2.5-flash`、Imagen、Veo、TTS、Decision 等全部模型及思考等级后缀（`-minimal` / `-low` / `-medium` / `-high` / `-xhigh` / `-max`）。
   - **Build 代理通道**：支持 Build 代理通道与隐藏模型发现；高风控 `-build` 代码助手模型默认受保护禁用，需设置 `enable_assistant_models: true` 才会开放目录与路由。
 - **四协议原生输入输出**：同时支持 `chat-completions`（OpenAI Chat）、`responses`（OpenAI Responses）、`anthropic`（Claude Messages）与 `gemini`（Google Gemini Native）请求/流式响应。
-- **全套 CLIProxyAPI 插件能力接入（9 大能力）**：
-  1. `auth_provider`：支持在 ECPA / CPA 控制台直接点击 **「开始登录」** 一键拉起本机独立 Chrome 窗口完成 OAuth 登录与自动轮询（`auth.login_start` / `auth.login_poll`），并 1 对 1 自动同步至 `~/.cli-proxy-api/aistudio2api-<email>.json`。
-  2. `model_provider`：静态目录 + 按账户动态发现 Playground 与隐藏模型目录。
-  3. `model_router`：支持 `aistudio/<model>` 前缀及无前缀模型名（如 `gemini-3.8-flash`、`gemini-4-argon`）自动路由。
-  4. `scheduler`：复用 AIStudio2API 原生 `AccountPool` 权益分级（Paid / Free）、受限账户识别、并发度与冷却感知调度。
-  5. `executor`：同步/流式生成、工具调用自动续写、Token 计数（SentencePiece + 上游 `CountTokens`）与多模态媒体透传。
-  6. `request_lifecycle_plugin`：跟踪请求完成度与状态码。
-  7. `quota_provider`：在 CPA 控制台实时展示账户权益等级、可用模型数与冷却恢复倒计时，支持一键重置冷却。
-  8. `command_line_plugin`：扩展 `--aistudio2api-status` 与 `--aistudio2api-login` 命令行参数。
-  9. `management_api` + 内置控制台页面（`/v0/resource/plugins/aistudio2api/accounts`）：提供单按钮启停控制、本机 Chrome 独立窗口登录、Cookie/StorageState 账户导入、冷却清理与实时运行日志。
+- **宿主原生管理**：在 EasyCLIProxyAPI / CLIProxyAPI 登录、编辑凭证、启停账号、查看额度及重置冷却。无需打开独立网页或向插件提供 CPA 管理密钥。
+- **按宿主选定的账号执行**：CPA 负责账号优先级、权重、模型排除和跨账号重试。插件只在指定账号上执行，保留协议转换、上游冷却检测和同账号重试。
+- **模型发现与路由**：按凭证提供模型目录。普通模型交给 CPA 路由；仅在有对应提供商时兼容 `aistudio/<模型>` 前缀。
 ---
 
 ## 架构概览
@@ -48,8 +41,8 @@ flowchart LR
     Client["Client (OpenAI / Responses / Claude / Gemini)"] --> CPA["CLIProxyAPI Host"]
     CPA -->|"C ABI v1 (pluginabi)"| Plugin["aistudio2api.{dylib,so,dll}"]
     subgraph Plugin["cpa-plugin-aistudio2api (In-Process)"]
-        Router["Model Router & Scheduler"] --> Runtime["AIStudio2API Runtime Manager"]
-        Runtime --> Pool["Account Pool & Cooldown Manager"]
+        Router["CPA-selected credential"] --> Runtime["AIStudio2API Runtime Manager"]
+        Runtime --> Pool["Session cache & cooldowns"]
         Runtime --> SM["In-Process SpiderMonkey VM (BotGuard WAA)"]
         UTLS["Firefox 158 uTLS / HTTP2 / HTTP3 Client"]
     end
@@ -60,35 +53,31 @@ flowchart LR
 
 ## 安装方式
 
-### 方式一：通过 CLIProxyAPI 插件商店安装（推荐）
-在 CLIProxyAPI 管理中心（或 EasyCLIProxyAPI 桌面端）进入 **插件（Plugins） -> 插件商店（Store）**，搜索 **`AIStudio2API`**（ID: `aistudio2api`）点击一键安装。
+本分支由 [Akias86](https://github.com/Akias86) 维护，与 [原插件](https://github.com/jianli9158/cpa-plugin-aistudio2api) 共用插件 ID `aistudio2api` 和凭证格式。**不要同时加载两版。** 若已从官方商店安装原版，请先备份配置和凭证，再卸载原版并重启内核。CPA 不允许直接跨源更新，卸载会移除对应插件配置。
 
-### 方式二：从 GitHub Releases 下载预编译包
-1. 前往 [Releases](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases) 下载对应平台的压缩包：
-   - macOS Apple Silicon: `aistudio2api_1.2.16_darwin_arm64.zip`
-   - macOS Intel: `aistudio2api_1.2.16_darwin_amd64.zip`
-   - Linux x86_64 (glibc 2.28+): `aistudio2api_1.2.16_linux_amd64.zip`
-   - Linux ARM64 (glibc 2.28+): `aistudio2api_1.2.16_linux_arm64.zip`
-   - Windows x86_64: `aistudio2api_1.2.16_windows_amd64.zip`
-   - Windows ARM64: `aistudio2api_1.2.16_windows_arm64.zip`
-2. 解压出动态库文件（`aistudio2api.dylib` / `aistudio2api.so` / `aistudio2api.dll`），放入 CLIProxyAPI 的插件目录：
+### 通过自建插件源安装
+
+1. 打开 EasyCLIProxyAPI **插件 → 插件设置 → 附加商店来源**，另起一行粘贴下方地址并保存：
    ```text
-   plugins/<goos>/<goarch>/aistudio2api.{dylib,so,dll}
+   https://raw.githubusercontent.com/Akias86/cpa-plugin-aistudio2api/main/registry.json
    ```
+2. 刷新**插件商店**，选择作者为 **Akias86** 的 **AIStudio2API Native**，点击安装。
+3. 在**本地插件**启用插件，按提示重启内核，检查版本和凭证启用状态。
 
-> [!NOTE]
-> **Linux 运行环境要求（`v1.2.6` 起内置 `glibc 2.28+` 兼容构建）**  
-> `linux_amd64` 与 `linux_arm64` 预编译 `.so` 均已通过 Zig `glibc 2.28` 工具链静态打包 C++ 运行时并锁定符号版本上限 `<= GLIBC_2.28`，可直接在官方 `eceasy/cli-proxy-api` Docker 镜像（Debian 12 / glibc 2.36）、Debian 10+、Ubuntu 20.04/22.04/24.04 及 RHEL/AlmaLinux/Rocky 8+ 上通过插件商店开箱加载。  
-> 由于 CLIProxyAPI 宿主二进制通过系统 glibc 执行 `dlopen`，不支持 Alpine (musl) 基础镜像。
+使用 CLIProxyAPI 时，也可将地址追加到下方配置中的 `plugins.store-sources`，再从管理中心安装。源文件只提供索引，安装包和更新来自本仓库的 [GitHub Releases](https://github.com/Akias86/cpa-plugin-aistudio2api/releases)。
 
-### 方式三：从源码构建
+### 手动安装
+
+停止宿主并备份旧文件，将对应平台 ZIP 根目录的动态库放入 `plugins/<goos>/<goarch>/`。Windows x64 使用 `plugins/windows/amd64/aistudio2api.dll`。移走旧版动态库后重启宿主。
+
+### 从源码构建
 #### 环境要求
 - Go 1.27+（需开启 `CGO_ENABLED=1`）
 - C/C++ 编译器（macOS: Xcode Command Line Tools；Linux: GCC/Clang；Windows: MinGW-w64 / LLVM-MinGW）
 
 #### 构建命令
 ```bash
-git clone https://github.com/jianli9158/cpa-plugin-aistudio2api.git
+git clone https://github.com/Akias86/cpa-plugin-aistudio2api.git
 cd cpa-plugin-aistudio2api
 
 # 自动下载 SpiderMonkey 预编译静态库并编译动态库到 dist/plugins/<goos>/<goarch>/
@@ -108,6 +97,8 @@ make test
 plugins:
   enabled: true
   dir: "plugins"
+  store-sources:
+    - "https://raw.githubusercontent.com/Akias86/cpa-plugin-aistudio2api/main/registry.json"
   configs:
     aistudio2api:
       enabled: true
@@ -117,104 +108,57 @@ plugins:
       warm_workers: 2
       max_active_workers: 5
       per_account_concurrency: 2
-      route_unprefixed_models: true
-      sync_auth_files: true
       fake_stream: false
-      model_aliases: ""
 ```
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | :--- | :---: | :---: | :--- |
 | `waa_backend` | `enum` | `"spidermonkey"` | BotGuard WAA 运行时后端（固定为进程内 `"spidermonkey"` 引擎，无需外部浏览器） |
-| `data_dir` | `string` | `"~/.aistudio2api"` | 插件内部账户状态、WAA 缓存与模型目录存储路径（独立于 `~/.cli-proxy-api` 以避免内部 JSON 被宿主误扫） |
-| `proxy` | `string` | `""` | 访问 Google AI Studio 的上游代理（支持 `http://`、`https://`、`socks5://`） |
+| `data_dir` | `string` | `"~/.aistudio2api"` | 会话、冷却和模型目录缓存；含敏感登录数据，请勿与宿主凭证目录混用 |
+| `proxy` | `string` | `""` | 默认上游代理。单个凭证的 `proxy_url` 优先，清空后恢复默认代理 |
 | `warm_workers` | `int` | `2` | 常驻预热的 WAA Worker 数量 |
 | `max_active_workers` | `int` | `5` | 最大活跃 WAA Worker 数量 |
 | `per_account_concurrency` | `int` | `2` | 单 Google 账号最大并发生成请求数 |
-| `route_unprefixed_models` | `bool` | `true` | 是否直接路由无前缀 AI Studio 模型（如 `gemini-3.8-flash`、`gemini-4-argon`）；自动遵守单账号与全局 `excluded_models` |
-| `sync_auth_files` | `bool` | `true` | 导入/删除账号时自动在 `~/.cli-proxy-api/` 下 1 对 1 同步/清理 `aistudio2api-<email>.json`（完整保留宿主写入的 `excluded_models`、`model_aliases`、`prefix`、`priority`、`weight` 等字段） |
 | `fake_stream` | `bool` | `false` | 伪流式开关：开启后向上游使用非流式完整收集响应后再向客户端流式下发事件 |
-| `model_aliases` | `string` | `""` | 插件级模型别名映射，逗号分隔 `别名:原模型ID` 或 `别名=原模型ID`（如 `my-argon:gemini-4-argon,my-flash:gemini-3.8-flash-preview`） |
-| `account_order` | `string` | `""` | `fill-first` 策略下优先使用的账户顺序（逗号或空格分隔的账户邮箱 ID） |
-| `max_account_switches` | `int` | `3` | 单次请求因额度或临时故障最多切换的额外账户数（`0` 表示不切换账户） |
 | `max_regenerations` | `int` | `3` | 单轮在无可见输出前发生异常结束（如 `MALFORMED_RESPONSE` / `MALFORMED_FUNCTION_CALL`）、流中断或流尾 5xx 时同轮重新生成的最大次数（`0` 表示禁用重试） |
 | `discover_hidden_models` | `bool` | `false` | 是否从官网前端脚本探测并加入账户未公开的隐藏模型 |
-| `model_accounts` | `string` | `""` | 逗号分隔的模型绑定账户映射（格式 `模型ID:账户1\|账户2`，如 `gemini-3.1-pro-preview:a@gmail.com\|b@gmail.com`） |
 | `upstream_channels` | `[]string` | `["playground"]` | 启用的上游通道（默认 `["playground"]`，如需开启 Build 代理通道可设为 `["playground", "build"]`） |
 | `first_event_hedge` | `string` | `"auto"` | 首包超时并发备用请求策略（`auto` 按近期首包耗时自适应，或填写秒数如 `"6s"`，`off` 关闭） |
 | `first_event_hedge_models` | `string` | `"gemini-4-argon"` | 启用首包并发备用请求的目标模型列表（逗号分隔，`*` 表示全部模型） |
 | `enable_assistant_models` | `bool` | `false` | 是否开启高风控 `-build` 写代码助手通道（默认关闭以防账号被 Google 封禁，仅建议测试账号开启） |
 | `allowed_mcp_hosts` | `string` | `""` | 管理员允许宿主连接的受信任 MCP 服务器主机/源白名单（逗号分隔，例如 `mcp.example.com,*.trusted.example.com`；默认留空禁用宿主侧 MCP 连接，并始终禁止非公网 IP 与非白名单重定向） |
 | `allowed_webhook_hosts` | `string` | `""` | 管理员允许投递后台交互 Webhook 的受信任主机/源白名单（逗号分隔；默认留空禁用 Webhook 出站投递，并始终禁止非公网 IP 与重定向） |
-| `first_event_timeout` | `string` | `"off"` | 单次尝试从取得账户起等待上游首个事件的超时时间（`off` 不限制，或填写正整数秒如 `"30"`；超时后自动换号重试） |
+| `first_event_timeout` | `string` | `"off"` | 单次尝试从取得账户起等待上游首个事件的超时时间（`off` 不限制，或填写正整数秒如 `"30"`；跨账号重试由宿主决定） |
 | `reply_tool` | `bool` | `false` | For SillyTavern：经内部 `final` 工具交付正文，减轻长对话与角色扮演场景的流式截断 |
 | `user_message_rewrite` | `enum` | `"off"` | For SillyTavern：发送前将用户消息改写为繁体（`"traditional"`）或火星文（`"martian"`），并要求模型默认以简体中文回复 |
 | `thinking_guard` | `bool` | `false` | For SillyTavern：引导思考阶段保持简洁抽象不复述敏感词并将思考上限收敛到低档，减轻思考阶段触发过滤截断 |
-| `account_switch_interval` | `string` | `"off"` | 同一请求内换号前的最短等待间隔（`off` 立即换号，或填写正整数秒如 `"3"`） |
-| `max_quota_switches` | `string` | `"off"` | 同一请求因额度耗尽触发换号的最大次数上限（`off` 不限制，`0` 不换号，或正整数） |
 | `hide_models` | `string` | `""` | 不在公开 API 中提供的目录模型 ID（逗号分隔；被隐藏模型不出现在 `/v1/models`，请求返回 404） |
 | `generate_content_accounts` | `string` | `""` | 被 Google 迁移到任务接口（Interactions）的模型仍沿用旧 `GenerateContent` 发送方式的账户 ID（逗号分隔） |
 
 ---
 
-## 模型排除与模型别名配置
+## 登录和凭证管理
 
-### 1. 排除模型 (`excluded-models`)
-插件采用 `ExecutorModelScopeOAuth` 作用域，100% 绑定启用状态的账户凭证并完整保留宿主凭证扩展字段：
-- **方式 A（单账号排除，GUI 直接生效）**：在 EasyCLIProxyAPI **「凭证管理」** 中找到 `aistudio2api` 账号 -> 点击 **「编辑」** -> 在 **「排除模型」** 中填入模型名或通配符（如 `gemini-2.5-flash*`、`*tts*`）并保存。
-- **方式 B（`config.yaml` 全局通道排除）**：
-  ```yaml
-  oauth:
-    excluded-models:
-      aistudio2api:
-        - "gemini-2.5-flash-preview-tts"
-        - "imagen-*"
-  ```
+1. 在 EasyCLIProxyAPI 的 **OAuth 登录** 中选择 **AIStudio2API → 开始登录**。在运行 CPA 的机器上自动弹出的独立 Chrome / Edge / Brave 窗口中完成登录。不要在另一个浏览器窗口中重复登录。
+2. 宿主轮询成功后保存凭证。也可运行 `cli-proxy-api --aistudio2api-login`，由 CPA 保存登录结果。`--aistudio2api-status` 只显示本地缓存数量，不代表宿主可用账号数。
+3. 在 **凭证管理** 中修改代理、前缀、优先级、权重、备注、排除模型和启用状态。配额、冷却重置及日志使用宿主入口。宿主本身的管理鉴权仍然有效。
 
-### 2. 模型别名 (`model_aliases` / `model-alias`)
-> **说明**：EasyCLIProxyAPI 桌面端的「高级功能 -> 模型别名」界面目前在客户端侧将 OAuth 通道下拉列表硬编码为 9 个内置通道，暂不直接列出第三方插件的模型列表。可通过以下 **3 种方式**配置 `aistudio2api` 模型别名，配置后的别名会自动注册进 `/v1/models` 并在 EasyCLIProxyAPI **「智能体配置」** 模型列表中正常显示：
+### 无桌面环境导入
 
-- **方式 A（推荐：在插件配置 `model_aliases` 中直接填写）**：  
-  在 EasyCLIProxyAPI **「插件管理 -> AIStudio2API -> 配置」** 的 `model_aliases` 字段（或 `config.yaml` 的 `plugins.configs.aistudio2api.model_aliases`）中填写逗号分隔的 `别名:原模型ID`（或 `别名=原模型ID`）：
-  ```yaml
-  plugins:
-    configs:
-      aistudio2api:
-        model_aliases: "my-argon:gemini-4-argon,my-flash:gemini-3.8-flash-preview"
-  ```
-- **方式 B（在 `config.yaml` 的 `oauth.model-alias` 中配置）**：
-  ```yaml
-  oauth:
-    model-alias:
-      aistudio2api:
-        - name: "gemini-4-argon"
-          alias: "my-argon"
-          fork: true
-  ```
-- **方式 C（在单账号凭证 `~/.cli-proxy-api/aistudio2api-<email>.json` 中配置）**：
-  ```json
-  "model_aliases": {
-    "my-argon": "gemini-4-argon"
-  }
-  ```
----
+通过宿主的凭证导入功能上传每个账号一个 JSON 文件，例如 `aistudio2api-user@example.com.json`。将下面的邮箱和空对象替换为自己的邮箱和有效的 StorageState 对象（不是路径或转义字符串）：
 
-## 账号登录与导入指南
+```json
+{"type":"aistudio2api","account_id":"user@example.com","storage_state":{}}
+```
 
-启动 CLIProxyAPI 后，插件会**随服务自动启动并预热**。支持以下三种方式添加 Google AI Studio 账号：
+也可以用 `cookie_header` 字符串或 `cookies` 数组替代 `storage_state`。只导入自己的会话，不要提交或分享凭证文件。
 
-### 方式一：在 ECPA / CPA 控制台直接点击「开始登录」（最简便）
-1. 在 EasyCLIProxyAPI（或 CLIProxyAPI 管理中心）的 **OAuth 登录** 或 **插件卡片** 页面找到 **`AIStudio2API`**，直接点击 **「开始登录」**。
-2. 插件会自动在后台弹出一个**本机独立隔离的 Chrome / Edge / Brave 窗口**（使用独立临时 `--user-data-dir` 并关闭 `AutomationControlled` 自动化特征，**不读取本机已有浏览器数据或系统钥匙串**，且不会触发 Google「不安全浏览器」拦截）。
-3. 在弹出的浏览器窗口中登录 Google 账号并进入 AI Studio 后，插件会自动抓取当前隔离会话的凭证、自动关闭窗口并清理临时目录，ECPA 界面将自动完成登录并加载新账号。
+### 从旧版迁移
 
-### 方式二：在插件内置管理面板登录或重登
-打开插件内置管理面板（浏览器访问 `http://127.0.0.1:8317/v0/resource/plugins/aistudio2api/accounts`，或在管理中心点击 **「插件 -> AI Studio (WAA)」**）：
-- 点击 **「🌐 启动本机 Chrome 无痕登录」**（或命令行运行 `cli-proxy-api --aistudio2api-login`）即可弹出独立浏览器窗口完成登录；
-- 对已有账户点击列表中的 **「无痕重登」** 即可一键刷新失效凭证。
-
-### 方式三：手动粘贴 Cookie / StorageState 导入（适用于无桌面环境或远程服务器）
-在插件内置管理面板中粘贴包含 `SAPISID` 与 `__Secure-1PSID` 的浏览器请求头 Cookie 字符串、Cookie-Editor JSON 数组或 Playwright `storage-state.json` 内容，点击 **「导入 Cookie / StorageState 账户」**。
+- 已有 CPA 凭证可继续使用，兼容旧的 `proxy` 字段。旧版退出时可能写入 `disabled: true`；新版不会猜测用户意图，请在宿主中检查并按需重新启用。
+- 仅存在于插件缓存中的账号不会再自动生成凭证，需重新登录或导入。删除宿主凭证不会清除本地会话缓存；如需彻底清理，请停服、备份并移除对应账号的缓存目录。
+- 不再提供插件 WebUI 或私有管理路由。`sync_auth_files`、`pin_executor_account`、`route_unprefixed_models`、`routing_strategy`、`account_order`、`model_accounts`、`max_account_switches`、`account_switch_interval`、`max_quota_switches` 不再生效。**升级前请把账号与模型限制迁移到 CPA 的凭证排除规则和路由配置。**
+- 优先使用 CPA 的 `oauth.model-alias` 和 `oauth.excluded-models`（提供商名为 `aistudio2api`）。旧的插件级 `model_aliases` / `model_mapping` 仍可从 YAML 读取。
 
 ---
 
@@ -248,4 +192,5 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 
 本项目基于 **[MIT License](./LICENSE)** 开源：
 - 原项目版权归属于 **[Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API)** (`Copyright (c) 2026 Mag1cFall`)。
-- CLIProxyAPI 插件适配层版权归属于 `Copyright (c) 2026 jianli9158`。
+- 原版 CLIProxyAPI 插件移植：`Copyright (c) 2026 jianli9158`。
+- AIStudio2API Native 分支：`Copyright (c) 2026 Akias86`。

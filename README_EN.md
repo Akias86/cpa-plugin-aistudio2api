@@ -1,4 +1,4 @@
-# cpa-plugin-aistudio2api (AIStudio2API for CLIProxyAPI)
+# AIStudio2API Native for CLIProxyAPI
 
 <p align="center">
   <a href="./README.md">简体中文</a> | <strong>English</strong>
@@ -29,16 +29,9 @@
   - **Playground Channel** (`MakerSuiteService/GenerateContent`): Supports `gemini-3.8-flash`, `gemini-4-argon`, `gemini-2.5-pro`, `gemini-2.5-flash`, Imagen, Veo, TTS, Decision, and thinking-level suffixes (`-minimal` / `-low` / `-medium` / `-high` / `-xhigh` / `-max`).
   - **Build Proxy Channel**: Supports the Build proxy channel and optional hidden-model discovery; high-risk `-build` code-assistant models are disabled by default unless `enable_assistant_models: true` is set.
 - **Native 4-Protocol Input/Output**: Accepts and streams `chat-completions` (OpenAI Chat), `responses` (OpenAI Responses), `anthropic` (Claude Messages), and `gemini` (Google Gemini Native) formats.
-- **Complete CLIProxyAPI Plugin Capabilities (All 9 Interfaces)**:
-  1. `auth_provider`: Supports clicking **"Start Login"** directly in the ECPA / CPA OAuth dashboard (`auth.login_start` / `auth.login_poll`) to launch an isolated local Chrome window and auto-capture credentials, syncing 1-to-1 with `~/.cli-proxy-api/aistudio2api-<email>.json`.
-  2. `model_provider`: Static + per-credential dynamic discovery of Playground & hidden model catalogs.
-  3. `model_router`: Routes both prefixed (`aistudio/<model>`) and unprefixed (`gemini-3.8-flash`, `gemini-4-argon`) model requests.
-  4. `scheduler`: Delegates to AIStudio2API's tier-aware (Paid / Free), restricted-account-aware, concurrency-aware, and cooldown-aware `AccountPool`.
-  5. `executor`: Synchronous & streaming generation, automatic tool-call continuation, local SentencePiece + upstream `CountTokens`, and multimodal media handling.
-  6. `request_lifecycle_plugin`: Tracks request completion and upstream status codes.
-  7. `quota_provider`: Reports account benefit tiers, available model counts, and cooldown recovery timers in the CPA dashboard with one-click reset.
-  8. `command_line_plugin`: Adds `--aistudio2api-status` and `--aistudio2api-login` CLI flags.
-  9. `management_api` + Embedded Web Console (`/v0/resource/plugins/aistudio2api/accounts`): Single-button service start/stop toggle, local isolated Chrome login, Cookie/StorageState account import, cooldown management, and live logs.
+- **Native management**: Sign in, edit credentials, toggle accounts, inspect quotas and reset cooldowns in EasyCLIProxyAPI / CLIProxyAPI. No separate dashboard or management key prompt.
+- **Host selection**: CPA controls priority, weight, model exclusions and cross-account retries. The plugin executes only on the selected account and retains protocol translation, cooldown detection and same-account retries.
+- **Discovery and routing**: CPA routes registered models. The legacy `aistudio/<model>` prefix is supported when the provider is available.
 ---
 
 ## Architecture
@@ -48,8 +41,8 @@ flowchart LR
     Client["Client (OpenAI / Responses / Claude / Gemini)"] --> CPA["CLIProxyAPI Host"]
     CPA -->|"C ABI v1 (pluginabi)"| Plugin["aistudio2api.{dylib,so,dll}"]
     subgraph Plugin["cpa-plugin-aistudio2api (In-Process)"]
-        Router["Model Router & Scheduler"] --> Runtime["AIStudio2API Runtime Manager"]
-        Runtime --> Pool["Account Pool & Cooldown Manager"]
+        Router["CPA-selected credential"] --> Runtime["AIStudio2API Runtime Manager"]
+        Runtime --> Pool["Session cache & cooldowns"]
         Runtime --> SM["In-Process SpiderMonkey VM (BotGuard WAA)"]
         UTLS["Firefox 158 uTLS / HTTP2 / HTTP3 Client"]
     end
@@ -60,35 +53,31 @@ flowchart LR
 
 ## Installation
 
-### Option 1: Install from CLIProxyAPI Plugin Store (Recommended)
-Open the CLIProxyAPI Management Center (or EasyCLIProxyAPI desktop app), navigate to **Plugins -> Store**, search for **`AIStudio2API`** (`aistudio2api`), and click **Install**.
+Maintained by [Akias86](https://github.com/Akias86), this fork uses the [original plugin](https://github.com/jianli9158/cpa-plugin-aistudio2api)'s ID `aistudio2api` and credential format. **Do not load both builds.** If you installed the original from the official store, back up the configuration and credentials, uninstall the original and restart the core. CPA blocks cross-source updates and uninstallation removes the plugin configuration.
 
-### Option 2: Download Prebuilt Binary from GitHub Releases
-1. Download the archive for your platform from [Releases](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases):
-   - macOS Apple Silicon: `aistudio2api_1.2.16_darwin_arm64.zip`
-   - macOS Intel: `aistudio2api_1.2.16_darwin_amd64.zip`
-   - Linux x86_64 (glibc 2.28+): `aistudio2api_1.2.16_linux_amd64.zip`
-   - Linux ARM64 (glibc 2.28+): `aistudio2api_1.2.16_linux_arm64.zip`
-   - Windows x86_64: `aistudio2api_1.2.16_windows_amd64.zip`
-   - Windows ARM64: `aistudio2api_1.2.16_windows_arm64.zip`
-2. Extract the dynamic library (`aistudio2api.dylib` / `aistudio2api.so` / `aistudio2api.dll`) into CLIProxyAPI's plugin directory:
+### Install from the custom registry
+
+1. In EasyCLIProxyAPI, open **Plugins → Plugin settings → Additional store sources**, append this URL on its own line and save:
    ```text
-   plugins/<goos>/<goarch>/aistudio2api.{dylib,so,dll}
+   https://raw.githubusercontent.com/Akias86/cpa-plugin-aistudio2api/main/registry.json
    ```
+2. Refresh the **Plugin store** and install **AIStudio2API Native** by **Akias86**.
+3. Enable it in **Local plugins**, restart the core if prompted and check the version and credential status.
 
-> [!NOTE]
-> **Linux Runtime Compatibility (`glibc 2.28+` starting in `v1.2.6`)**  
-> Prebuilt `linux_amd64` and `linux_arm64` `.so` libraries are compiled via Zig targeting `glibc 2.28` with C++ runtime statically linked, supporting the official `eceasy/cli-proxy-api` Docker image (Debian 12 / glibc 2.36), Debian 10+, Ubuntu 20.04/22.04/24.04, and RHEL/AlmaLinux/Rocky 8+ out of the box via the Plugin Store.  
-> Alpine (`musl`) containers are not supported because the host CLIProxyAPI binary loads plugins via glibc `dlopen`.
+In CLIProxyAPI, append the same URL to `plugins.store-sources` as shown below, then install from the management center. The registry is only an index; packages and updates come from this repository's [GitHub Releases](https://github.com/Akias86/cpa-plugin-aistudio2api/releases).
 
-### Option 3: Build from Source
+### Manual installation
+
+Stop the host and back up the existing files. Copy the library at the root of your platform ZIP into `plugins/<goos>/<goarch>/`, e.g. `plugins/windows/amd64/aistudio2api.dll` on Windows x64. Move old libraries out of that directory before restarting the host.
+
+### Build from source
 #### Prerequisites
 - Go 1.27+ with `CGO_ENABLED=1`
 - C/C++ compiler (macOS: Xcode Command Line Tools; Linux: GCC/Clang; Windows: MinGW-w64 / LLVM-MinGW)
 
 #### Build Commands
 ```bash
-git clone https://github.com/jianli9158/cpa-plugin-aistudio2api.git
+git clone https://github.com/Akias86/cpa-plugin-aistudio2api.git
 cd cpa-plugin-aistudio2api
 
 # Automatically downloads SpiderMonkey static library and builds into dist/plugins/<goos>/<goarch>/
@@ -108,6 +97,8 @@ Enable the plugin in CLIProxyAPI's `config.yaml`:
 plugins:
   enabled: true
   dir: "plugins"
+  store-sources:
+    - "https://raw.githubusercontent.com/Akias86/cpa-plugin-aistudio2api/main/registry.json"
   configs:
     aistudio2api:
       enabled: true
@@ -117,104 +108,57 @@ plugins:
       warm_workers: 2
       max_active_workers: 5
       per_account_concurrency: 2
-      route_unprefixed_models: true
-      sync_auth_files: true
       fake_stream: false
-      model_aliases: ""
 ```
 
 | Field | Type | Default | Description |
 | :--- | :---: | :---: | :--- |
 | `waa_backend` | `enum` | `"spidermonkey"` | BotGuard WAA runtime engine (in-process `"spidermonkey"` VM, no external browser needed) |
-| `data_dir` | `string` | `"~/.aistudio2api"` | Directory storing internal account state, WAA cache, and model catalogs (kept outside `~/.cli-proxy-api` so internal JSON files are not scanned as credentials) |
-| `proxy` | `string` | `""` | Optional upstream proxy URL (`http://`, `https://`, `socks5://`) for Google AI Studio traffic |
+| `data_dir` | `string` | `"~/.aistudio2api"` | Cache for sessions, cooldowns and models. Contains sensitive data; keep separate from the CPA auth directory |
+| `proxy` | `string` | `""` | Default upstream proxy. Per-credential `proxy_url` takes precedence; clearing it restores the default |
 | `warm_workers` | `int` | `2` | Number of pre-warmed WAA workers |
 | `max_active_workers` | `int` | `5` | Maximum concurrent active WAA workers |
 | `per_account_concurrency` | `int` | `2` | Maximum concurrent generation requests per Google account |
-| `route_unprefixed_models` | `bool` | `true` | Route unprefixed AI Studio models (`gemini-3.8-flash`, `gemini-4-argon`, etc.) while honoring per-account and global `excluded_models` |
-| `sync_auth_files` | `bool` | `true` | Automatically sync/remove 1-to-1 `aistudio2api-<email>.json` files in `~/.cli-proxy-api/` while preserving host-managed fields (`excluded_models`, `model_aliases`, `prefix`, `priority`, `weight`, etc.) |
 | `fake_stream` | `bool` | `false` | Collect full response upstream via non-streaming RPC before streaming events to the client |
-| `model_aliases` | `string` | `""` | Comma-separated model aliases in `alias:target` or `alias=target` format (e.g. `my-argon:gemini-4-argon,my-flash:gemini-3.8-flash-preview`) |
-| `account_order` | `string` | `""` | Priority account order under `fill-first` routing strategy (comma- or space-separated account email IDs) |
-| `max_account_switches` | `int` | `3` | Maximum additional accounts to try per request on quota/transient errors (`0` disables account switching) |
 | `max_regenerations` | `int` | `3` | Maximum same-turn regenerations on abnormal finish (`MALFORMED_RESPONSE` / `MALFORMED_FUNCTION_CALL`), stream interruption, or trailing 5xx before any visible output (`0` disables retries) |
 | `discover_hidden_models` | `bool` | `false` | Probe and include unreleased hidden models from the AI Studio frontend bundle |
-| `model_accounts` | `string` | `""` | Comma-separated model-to-account bindings in `model:account1\|account2` format (e.g. `gemini-3.1-pro-preview:a@gmail.com\|b@gmail.com`) |
 | `upstream_channels` | `[]string` | `["playground"]` | Enabled upstream channels (defaults to `["playground"]`; set to `["playground", "build"]` to also enable Build proxy channel) |
 | `first_event_hedge` | `string` | `"auto"` | First-event timeout backup request hedging policy (`auto` adapts to recent latency, or duration like `"6s"`, `off` to disable) |
 | `first_event_hedge_models` | `string` | `"gemini-4-argon"` | Target models for first-event hedging (comma-separated, `*` for all models) |
 | `enable_assistant_models` | `bool` | `false` | Enable high-risk `-build` code-assistant models (disabled by default to protect accounts; test accounts only) |
 | `allowed_mcp_hosts` | `string` | `""` | Administrator-controlled allowlist of trusted MCP server hosts/origins for host-side connections (comma-separated, e.g. `mcp.example.com,*.trusted.example.com`; empty disables host-side MCP connections by default; non-public IPs and unallowlisted redirects are always blocked) |
 | `allowed_webhook_hosts` | `string` | `""` | Administrator-controlled allowlist of trusted hosts/origins for background interaction webhook delivery (comma-separated; empty disables webhook delivery by default; non-public IPs and redirects are always blocked) |
-| `first_event_timeout` | `string` | `"off"` | Per-attempt timeout waiting for the first upstream event (`off` disables, or positive seconds like `"30"`; automatically switches account on timeout) |
+| `first_event_timeout` | `string` | `"off"` | Per-attempt timeout waiting for the first upstream event (`off` disables, or positive seconds like `"30"`; CPA decides whether to retry with another account) |
 | `reply_tool` | `bool` | `false` | For SillyTavern: deliver replies via internal `final` tool call to mitigate streaming truncation in long/roleplay chats |
 | `user_message_rewrite` | `enum` | `"off"` | For SillyTavern: rewrite outgoing user Chinese text to Traditional (`"traditional"`) or Martian (`"martian"`) while instructing the model to reply in Simplified Chinese |
 | `thinking_guard` | `bool` | `false` | For SillyTavern: guide reasoning to stay brief/abstract without repeating sensitive terms and cap thinking effort at `low` |
-| `account_switch_interval` | `string` | `"off"` | Minimum interval before switching accounts within a request (`off` switches immediately, or positive integer seconds like `"3"`) |
-| `max_quota_switches` | `string` | `"off"` | Maximum quota-exhaustion account switches per request (`off` unlimited, `0` disables quota switching, or positive integer) |
 | `hide_models` | `string` | `""` | Comma-separated catalog model IDs hidden from `/v1/models` and rejected with 404 |
 | `generate_content_accounts` | `string` | `""` | Comma-separated account IDs that keep using `GenerateContent` for models migrated by Google to the Interactions task API |
 
 ---
 
-## Excluded Models & Model Aliases
+## Login and credentials
 
-### 1. Excluded Models (`excluded-models`)
-The plugin uses `ExecutorModelScopeOAuth` so published models are strictly bound to enabled account credentials and respect both per-credential and global exclusions:
-- **Option A (Per-Credential GUI)**: In EasyCLIProxyAPI **Credentials**, edit an `aistudio2api` credential and add model names or wildcards (e.g. `gemini-2.5-flash*`, `*tts*`) under **Excluded Models**.
-- **Option B (Global `config.yaml`)**:
-  ```yaml
-  oauth:
-    excluded-models:
-      aistudio2api:
-        - "gemini-2.5-flash-preview-tts"
-        - "imagen-*"
-  ```
+1. In EasyCLIProxyAPI, choose **OAuth Login → AIStudio2API → Start Login**. Complete sign-in in the isolated Chrome / Edge / Brave window opened automatically on the machine running CPA, not a separate browser window.
+2. CPA polls and saves the result. Alternatively run `cli-proxy-api --aistudio2api-login` to let CPA save a browser login. `--aistudio2api-status` reports the number of local cached sessions, not active CPA credentials.
+3. Edit the proxy, prefix, priority, weight, note, excluded models and enabled state in **Credentials**. Use the host's quota, cooldown reset and log views. Host management authentication still applies.
 
-### 2. Model Aliases (`model_aliases` / `model-alias`)
-> **Note**: EasyCLIProxyAPI's **Advanced Features -> Model Aliases** UI currently hardcodes its OAuth channel selector to 9 built-in channels on the client side and does not list third-party plugin catalogs directly. You can configure `aistudio2api` model aliases using any of the **3 methods** below—configured aliases are registered in `/v1/models` and appear in EasyCLIProxyAPI's **Agent Configuration** model selector:
+### Headless import
 
-- **Option A (Recommended: Plugin `model_aliases` setting)**:  
-  Set `model_aliases` in **Plugins -> AIStudio2API -> Settings** (or under `plugins.configs.aistudio2api.model_aliases` in `config.yaml`) using comma-separated `alias:target` (or `alias=target`) pairs:
-  ```yaml
-  plugins:
-    configs:
-      aistudio2api:
-        model_aliases: "my-argon:gemini-4-argon,my-flash:gemini-3.8-flash-preview"
-  ```
-- **Option B (Global `oauth.model-alias` in `config.yaml`)**:
-  ```yaml
-  oauth:
-    model-alias:
-      aistudio2api:
-        - name: "gemini-4-argon"
-          alias: "my-argon"
-          fork: true
-  ```
-- **Option C (Per-Credential JSON `~/.cli-proxy-api/aistudio2api-<email>.json`)**:
-  ```json
-  "model_aliases": {
-    "my-argon": "gemini-4-argon"
-  }
-  ```
----
+Upload one JSON file per account through the host's credential importer, e.g. `aistudio2api-user@example.com.json`. Replace the example email and empty object with your email and a valid StorageState object, not a path or escaped string:
 
-## Account Login & Import Guide
+```json
+{"type":"aistudio2api","account_id":"user@example.com","storage_state":{}}
+```
 
-When CLIProxyAPI starts, the plugin **automatically starts and pre-warms** in the background. You can add Google AI Studio accounts in three ways:
+A `cookie_header` string or `cookies` array can replace `storage_state`. Only import your own sessions. Never share or commit credential files.
 
-### Method 1: Click "Start Login" Directly in ECPA / CPA Dashboard (Easiest)
-1. In EasyCLIProxyAPI (or the CLIProxyAPI Management Center), go to the **OAuth Login** or **Plugins** page, find **`AIStudio2API`**, and click **"Start Login"**.
-2. The plugin immediately launches an **isolated local Chrome / Edge / Brave window** in the background (using a temporary `--user-data-dir` with Blink `AutomationControlled` disabled so it never reads your existing browser profiles or OS keychains, and passes Google Sign-In without triggering *"This browser or app may not be secure"*).
-3. Sign in to your Google account and reach AI Studio; the plugin automatically captures the isolated session's credentials, closes the window, cleans up the temporary directory, and completes the login in ECPA.
+### Migration
 
-### Method 2: Login or Relogin from the Embedded Plugin Console
-Open the embedded plugin console (`http://127.0.0.1:8317/v0/resource/plugins/aistudio2api/accounts`, or click **Plugins -> AI Studio (WAA)** in the sidebar):
-- Click **🌐 Launch Local Chrome Incognito Login** (or run `cli-proxy-api --aistudio2api-login`) to sign in via an isolated browser window;
-- Click **Incognito Relogin** on any existing account row to refresh expired credentials.
-
-### Method 3: Cookie / StorageState Import (For Headless / Remote Servers)
-Paste a browser request Cookie header (containing `SAPISID` and `__Secure-1PSID`), a Cookie-Editor JSON array, or a Playwright `storage-state.json` document in the plugin console and click **Import Cookie / StorageState Account**.
+- Existing CPA credentials and the legacy `proxy` field remain supported. The previous plugin could set `disabled: true` on shutdown. Check in CPA and re-enable only intended credentials.
+- Cache-only accounts are not exported automatically. Sign in again or import them. Removing a CPA credential does not erase cached sessions; stop the host, back up and remove the corresponding account cache directory for full cleanup.
+- The plugin dashboard and private management routes are removed. The plugin ignores `sync_auth_files`, `pin_executor_account`, `route_unprefixed_models`, `routing_strategy`, `account_order`, `model_accounts`, `max_account_switches`, `account_switch_interval` and `max_quota_switches`. **Move model/account restrictions to CPA credential exclusions and routing before upgrading.**
+- Prefer CPA's `oauth.model-alias` and `oauth.excluded-models` with provider `aistudio2api`. Legacy plugin `model_aliases` / `model_mapping` values are still read from YAML.
 
 ---
 
@@ -248,4 +192,5 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 
 Released under the **[MIT License](./LICENSE)**:
 - Original project copyright: **[Mag1cFall/AIStudio2API](https://github.com/Mag1cFall/AIStudio2API)** (`Copyright (c) 2026 Mag1cFall`).
-- CLIProxyAPI native plugin port copyright: `Copyright (c) 2026 jianli9158`.
+- Original CLIProxyAPI native plugin port: `Copyright (c) 2026 jianli9158`.
+- AIStudio2API Native fork: `Copyright (c) 2026 Akias86`.

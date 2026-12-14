@@ -248,8 +248,8 @@ func (admin *runtimeAdmin) CreateAccount(ctx context.Context, input api.AccountC
 	}
 	target, done := admin.accountCommit()
 	var account *aistudio.Account
-	if _, exists := target.accountIDs()[strings.ToLower(strings.TrimSpace(result.Email))]; exists {
-		account, err = target.updateImportedAccount(ctx, result.Email, 0, accountConfig.Note, result.StorageState, directory)
+	if existing, exists := target.pool.AccountByID(result.Email); exists {
+		account, err = target.updateImportedAccount(ctx, existing.ID, 0, accountConfig.Note, result.StorageState, directory)
 	} else {
 		account, err = target.addAccount(accountConfig, result.StorageState, directory)
 	}
@@ -324,22 +324,6 @@ func cookieAccountEntries(template api.CookieBrowser, accounts []chromeauth.Cook
 		entries[index] = entry
 	}
 	return entries
-}
-
-// accountIDs 返回已导入且不需要重新登录的账户小写 ID 与其服务受限的原因，没有受限时原因为空
-func (admin *runtimeAdmin) accountIDs() map[string]string {
-	existing := make(map[string]string)
-	for _, status := range admin.pool.Status() {
-		if status.State == aistudio.AccountAuthRequired {
-			continue
-		}
-		restricted := ""
-		if status.State == aistudio.AccountRestricted {
-			restricted = status.Message
-		}
-		existing[strings.ToLower(strings.TrimSpace(status.ID))] = restricted
-	}
-	return existing
 }
 
 // accountRestricted 返回账户服务受限、拒绝导入的错误

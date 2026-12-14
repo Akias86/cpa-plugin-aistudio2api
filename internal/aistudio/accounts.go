@@ -4928,6 +4928,28 @@ func timePointer(value time.Time) *time.Time {
 	return &copy
 }
 
+// AccountModels snapshots the catalog while background discovery can replace it.
+func (p *AccountPool) AccountModels(id string) []Model {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if acc := p.byID[id]; acc != nil && acc.Config.Enabled {
+		return cloneModels(acc.Models)
+	}
+	return nil
+}
+
+// CredentialSnapshot reads the host-facing account fields together under the pool lock.
+// Storage states are replaced, not mutated, when the session is renewed.
+func (p *AccountPool) CredentialSnapshot(id string) (AccountConfig, StorageState, AccountState, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	acc := p.byID[strings.ToLower(strings.TrimSpace(id))]
+	if acc == nil {
+		return AccountConfig{}, StorageState{}, "", false
+	}
+	return acc.Config, acc.StorageState, acc.State, true
+}
+
 // AccountByID returns the Account in the pool matching the given ID (case-insensitive).
 func (p *AccountPool) AccountByID(accountID string) (*Account, bool) {
 	if p == nil {

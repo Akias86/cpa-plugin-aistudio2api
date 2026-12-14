@@ -15,7 +15,6 @@ import (
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
-	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/cpa"
 	"github.com/Mag1cFall/AIStudio2API/internal/pluginabi"
 	"github.com/Mag1cFall/AIStudio2API/internal/pluginapi"
@@ -40,7 +39,7 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
 	}()
 
-	cfgYAML := []byte("data_dir: " + tmpDir + "\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n")
+	cfgYAML := []byte("data_dir: " + tmpDir + "\nwaa_backend: spidermonkey\nauto_start: false\n")
 	regReq, _ := json.Marshal(map[string]any{
 		"config_yaml":    cfgYAML,
 		"schema_version": pluginabi.SchemaVersion,
@@ -136,32 +135,19 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		t.Fatalf("model.route failed: %v", err)
 	}
 	rResp := routeRes.(pluginapi.ModelRouteResponse)
-	if !rResp.Handled || rResp.TargetKind != pluginapi.ModelRouteTargetSelf || rResp.TargetModel != "gemini-3.1-pro-preview" {
-		t.Fatalf("unexpected model.route response: %+v", rResp)
+	if rResp.Handled {
+		t.Fatal("must not route without a host provider")
 	}
-
-	// 4. scheduler.pick
-	schedReq, _ := json.Marshal(pluginapi.SchedulerPickRequest{
-		Provider: "aistudio2api",
-		Model:    "gemini-3.1-pro-preview",
-		Candidates: []pluginapi.SchedulerAuthCandidate{
-			{
-				ID:         "aistudio2api-user@example.com.json",
-				Provider:   "aistudio2api",
-				Status:     "active",
-				Attributes: map[string]string{"provider": "aistudio2api", "account_id": "user@example.com"},
-			},
-		},
-	})
-	schedRes, err := p.HandleMethod(pluginabi.MethodSchedulerPick, schedReq)
-	if err != nil {
-		t.Fatalf("scheduler.pick failed: %v", err)
+	for _, key := range []string{"management_api", "scheduler"} {
+		if !strings.Contains(string(regJSON), `"`+key+`":false`) {
+			t.Fatalf("%s still registered", key)
+		}
 	}
-	sResp := schedRes.(pluginapi.SchedulerPickResponse)
-	if !sResp.Handled {
-		t.Fatalf("expected scheduler.pick Handled=true, got: %+v", sResp)
+	for _, method := range []string{pluginabi.MethodManagementRegister, pluginabi.MethodManagementHandle, pluginabi.MethodSchedulerPick} {
+		if _, err := p.HandleMethod(method, nil); err == nil {
+			t.Fatalf("obsolete method still active: %s", method)
+		}
 	}
-
 	// 5. quota.describe & quota.fetch
 	qDesc, err := p.HandleMethod(pluginabi.MethodQuotaDescribe, nil)
 	if err != nil {
@@ -171,184 +157,19 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 		t.Fatalf("expected SupportsReset=true")
 	}
 
-	qFetch, err := p.HandleMethod(pluginabi.MethodQuotaFetch, []byte(`{"provider":"aistudio2api"}`))
-	if err != nil {
-		t.Fatalf("quota.fetch failed: %v", err)
+	for _, method := range []string{pluginabi.MethodQuotaFetch, pluginabi.MethodQuotaReset} {
+		if _, err := p.HandleMethod(method, []byte("{}")); err == nil {
+			t.Fatalf("%s must not fall back to another account", method)
+		}
 	}
-	if qFetch.(pluginapi.QuotaFetchResponse).Subscription == nil {
-		t.Fatalf("expected Subscription in quota.fetch")
-	}
-
-	// 6. management.register & management.handle (Web UI & Status API)
-	mgmtReg, err := p.HandleMethod(pluginabi.MethodManagementRegister, nil)
-	if err != nil {
-		t.Fatalf("management.register failed: %v", err)
-	}
-	mgmtRegJSON, _ := json.Marshal(mgmtReg)
-	if !strings.Contains(string(mgmtRegJSON), `"/accounts"`) {
-		t.Fatalf("missing resource route in management.register: %s", string(mgmtRegJSON))
-	}
-
-	uiReq, _ := json.Marshal(pluginapi.ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/resource/plugins/aistudio2api/accounts",
-	})
-	uiRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, uiReq)
-	if err != nil {
-		t.Fatalf("management.handle UI failed: %v", err)
-	}
-	uiResp := uiRes.(pluginapi.ManagementResponse)
-	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiResp.Body), "启动本机 Chrome 无痕登录") {
-		t.Fatalf("unexpected UI response: status=%d len=%d", uiResp.StatusCode, len(uiResp.Body))
-	}
-	if strings.Contains(string(uiResp.Body), "autologin") || strings.Contains(string(uiResp.Body), "URLSearchParams(window.location.search)") {
-		t.Fatalf("resource UI page must not auto-trigger actions or read credentials from URL query parameters")
-	}
-
-	resStatusReq, _ := json.Marshal(pluginapi.ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/resource/plugins/aistudio2api/accounts",
-		Query:  map[string][]string{"view": {"status"}},
-	})
-	resStatusRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, resStatusReq)
-	if err != nil {
-		t.Fatalf("management.handle resource with query failed: %v", err)
-	}
-	resStatusResp := resStatusRes.(pluginapi.ManagementResponse)
-	if resStatusResp.StatusCode != http.StatusOK || !strings.Contains(resStatusResp.Headers.Get("Content-Type"), "text/html") || strings.Contains(string(resStatusResp.Body), `"waa_backend":"spidermonkey"`) {
-		t.Fatalf("expected static HTML only on /v0/resource/plugins/..., got content-type=%q", resStatusResp.Headers.Get("Content-Type"))
-	}
-	statusReq, _ := json.Marshal(pluginapi.ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/aistudio2api/status",
-	})
-	statusRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, statusReq)
-	if err != nil {
-		t.Fatalf("management.handle status failed: %v", err)
-	}
-	statusResp := statusRes.(pluginapi.ManagementResponse)
-	if statusResp.StatusCode != http.StatusOK || !strings.Contains(string(statusResp.Body), `"waa_backend":"spidermonkey"`) || !strings.Contains(string(statusResp.Body), `"chrome_available"`) {
-		t.Fatalf("unexpected status response: %s", string(statusResp.Body))
-	}
-
 	t.Setenv("AISTUDIO2API_NO_AUTO_BROWSER", "1")
-	startRes, err := p.HandleMethod(pluginabi.MethodAuthLoginStart, []byte(`{"provider":"aistudio2api","base_url":"http://127.0.0.1:8317/v8/management/oauth/callback"}`))
-	if err != nil {
-		t.Fatalf("auth.login_start failed: %v", err)
+	if _, err := p.HandleMethod(pluginabi.MethodAuthLoginStart, []byte("{}")); err == nil || !strings.Contains(err.Error(), "JSON") {
+		t.Fatal("missing browser should explain the native import fallback")
 	}
-	startResp := startRes.(pluginapi.AuthLoginStartResponse)
-	if startResp.URL != "http://127.0.0.1:8317/v0/resource/plugins/aistudio2api/accounts" {
-		t.Fatalf("expected valid full URL in AuthLoginStartResponse, got %q", startResp.URL)
+	poll, err := p.HandleMethod(pluginabi.MethodAuthLoginPoll, []byte(`{"State":"unknown"}`))
+	if err != nil || poll.(pluginapi.AuthLoginPollResponse).Status != pluginapi.AuthLoginStatusError {
+		t.Fatalf("unknown login must not return another session: %v", err)
 	}
-}
-
-func TestAuthFileDisabledSyncOnServiceStopAndShutdown(t *testing.T) {
-	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
-	t.Setenv("USERPROFILE", tmpHome)
-	authDir := filepath.Join(tmpHome, ".cli-proxy-api")
-	if err := os.MkdirAll(authDir, 0o700); err != nil {
-		t.Fatalf("mkdir authDir: %v", err)
-	}
-	dataDir := filepath.Join(tmpHome, ".aistudio2api")
-	authFilePath := filepath.Join(authDir, "aistudio2api-testuser@gmail.com.json")
-	initialPayload := `{
-		"type": "aistudio2api",
-		"provider": "aistudio2api",
-		"account_id": "testuser@gmail.com",
-		"email": "testuser@gmail.com",
-		"label": "testuser@gmail.com",
-		"disabled": true,
-		"storage_state": {
-			"cookies": [
-				{"name": "SAPISID", "value": "test-sapisid-val", "domain": ".google.com", "path": "/", "secure": true, "sameSite": "None"},
-				{"name": "__Secure-1PSID", "value": "test-1psid-val", "domain": ".google.com", "path": "/", "secure": true, "sameSite": "None"},
-				{"name": "__Secure-3PSID", "value": "test-3psid-val", "domain": ".google.com", "path": "/", "secure": true, "sameSite": "None"},
-				{"name": "SID", "value": "test-sid-val", "domain": ".google.com", "path": "/", "sameSite": "Lax"}
-			],
-			"origins": []
-		}
-	}`
-	if err := os.WriteFile(authFilePath, []byte(initialPayload), 0o600); err != nil {
-		t.Fatalf("write initial auth file: %v", err)
-	}
-
-	p := cpa.NewPlugin(nil)
-	defer func() {
-		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, []byte(`{}`))
-	}()
-
-	cfgYAML := []byte("data_dir: \"" + filepath.ToSlash(dataDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: true\n")
-	regReq, _ := json.Marshal(map[string]any{
-		"config_yaml":    cfgYAML,
-		"schema_version": pluginabi.SchemaVersion,
-	})
-	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
-		t.Fatalf("plugin.register failed: %v", err)
-	}
-	// Simulate auto_start=true runtime state for startup sync test
-	cfgYAMLAuto := []byte("data_dir: \"" + filepath.ToSlash(dataDir) + "\"\nwaa_backend: spidermonkey\nauto_start: true\nsync_auth_files: true\n")
-	regReqAuto, _ := json.Marshal(map[string]any{
-		"config_yaml":    cfgYAMLAuto,
-		"schema_version": pluginabi.SchemaVersion,
-	})
-	if _, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, regReqAuto); err != nil {
-		t.Fatalf("plugin.reconfigure failed: %v", err)
-	}
-
-	// 1. Parse auth during startup window -> should import account as enabled and flip disabled=false on disk
-	parseReq, _ := json.Marshal(pluginapi.AuthParseRequest{
-		FileName: "aistudio2api-testuser@gmail.com.json",
-		RawJSON:  []byte(initialPayload),
-	})
-	parseRes, err := p.HandleMethod(pluginabi.MethodAuthParse, parseReq)
-	if err != nil {
-		t.Fatalf("auth.parse failed: %v", err)
-	}
-	parseResp := parseRes.(pluginapi.AuthParseResponse)
-	if !parseResp.Handled || parseResp.Auth.Disabled {
-		t.Fatalf("expected auth to be enabled on plugin startup, got Disabled=%v", parseResp.Auth.Disabled)
-	}
-
-	checkDiskDisabled := func(wantDisabled bool, wantStopped bool, step string) {
-		t.Helper()
-		raw, err := os.ReadFile(authFilePath)
-		if err != nil {
-			t.Fatalf("%s: read auth file: %v", step, err)
-		}
-		var doc map[string]any
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			t.Fatalf("%s: unmarshal auth file: %v", step, err)
-		}
-		gotDisabled, _ := doc["disabled"].(bool)
-		gotStopped, _ := doc["service_stopped"].(bool)
-		if gotDisabled != wantDisabled || gotStopped != wantStopped {
-			t.Fatalf("%s: disk auth file disabled=%v service_stopped=%v, want disabled=%v service_stopped=%v", step, gotDisabled, gotStopped, wantDisabled, wantStopped)
-		}
-	}
-	checkDiskDisabled(false, false, "after startup auth.parse")
-
-	// 2. Stop service via management API -> should mark disk auth file disabled=true, service_stopped=true
-	stopReq, _ := json.Marshal(pluginapi.ManagementRequest{
-		Method: http.MethodPost,
-		Path:   "/v0/management/aistudio2api/service/stop",
-	})
-	if _, err := p.HandleMethod(pluginabi.MethodManagementHandle, stopReq); err != nil {
-		t.Fatalf("service/stop failed: %v", err)
-	}
-	checkDiskDisabled(true, true, "after service/stop")
-
-	// 3. Re-enable plugin (reconfigure with auto_start=true) -> should restore disabled=false, service_stopped=false
-	if _, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, regReqAuto); err != nil {
-		t.Fatalf("plugin.reconfigure failed: %v", err)
-	}
-	checkDiskDisabled(false, false, "after plugin reconfigure/enable")
-
-	// 4. Quiesce/Shutdown plugin -> should mark disk auth file disabled=true, service_stopped=true
-	if _, err := p.HandleMethod(pluginabi.MethodPluginQuiesce, []byte(`{}`)); err != nil {
-		t.Fatalf("plugin.quiesce failed: %v", err)
-	}
-	checkDiskDisabled(true, true, "after plugin.quiesce")
 }
 
 func TestSpiderMonkeyBotGuardVMIntegration(t *testing.T) {
@@ -415,24 +236,6 @@ func TestDefaultUpstreamChannelsAndStreamedCallUnaryFallback(t *testing.T) {
 	if !aistudio.BuildGenerationDisabled(disabledErr) {
 		t.Fatalf("expected BuildGenerationDisabled=true for %v", disabledErr)
 	}
-
-	// Verify embedded webui.html serves cleanly with the account lock conflict diagnostic
-	p := cpa.NewPlugin(nil)
-	defer func() {
-		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
-	}()
-	uiReq, _ := json.Marshal(pluginapi.ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/resource/plugins/aistudio2api/accounts",
-	})
-	uiRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, uiReq)
-	if err != nil {
-		t.Fatalf("webui management handle failed: %v", err)
-	}
-	uiResp := uiRes.(pluginapi.ManagementResponse)
-	if uiResp.StatusCode != http.StatusOK || !strings.Contains(string(uiResp.Body), "进程锁冲突 (多端共用)") {
-		t.Fatalf("unexpected webui response status=%d len=%d", uiResp.StatusCode, len(uiResp.Body))
-	}
 }
 
 func TestExcludedModelsAndAliasPreservation(t *testing.T) {
@@ -448,7 +251,7 @@ func TestExcludedModelsAndAliasPreservation(t *testing.T) {
 		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
 	}()
 
-	cfgYAML := []byte("data_dir: " + tmpDir + "\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: true\nmodel_mapping: my-custom-pro=gemini-3.1-pro-preview\n")
+	cfgYAML := []byte("data_dir: " + tmpDir + "\nwaa_backend: spidermonkey\nauto_start: false\nmodel_mapping: my-custom-pro=gemini-3.1-pro-preview\n")
 	regReq, _ := json.Marshal(map[string]any{
 		"config_yaml":    cfgYAML,
 		"schema_version": pluginabi.SchemaVersion,
@@ -493,17 +296,11 @@ func TestExcludedModelsAndAliasPreservation(t *testing.T) {
 		t.Fatalf("expected StorageJSON to preserve excluded_models and model_aliases, got %s", string(parsed.Auth.StorageJSON))
 	}
 
-	// Mapped alias should appear in catalog and route to target model
-	routeAliasReq, _ := json.Marshal(pluginapi.ModelRouteRequest{
-		RequestedModel: "my-custom-pro",
-	})
-	routeAliasRes, err := p.HandleMethod(pluginabi.MethodModelRoute, routeAliasReq)
-	if err != nil {
-		t.Fatalf("model.route alias failed: %v", err)
-	}
-	aliasRoute := routeAliasRes.(pluginapi.ModelRouteResponse)
-	if !aliasRoute.Handled || aliasRoute.TargetModel != "gemini-3.1-pro-preview" {
-		t.Fatalf("expected my-custom-pro routed to gemini-3.1-pro-preview, got %+v", aliasRoute)
+	// Plugin aliases enter the host catalog and must go through host routing.
+	catalog, err := p.HandleMethod(pluginabi.MethodModelStatic, nil)
+	encoded, _ := json.Marshal(catalog)
+	if err != nil || !strings.Contains(string(encoded), "my-custom-pro") {
+		t.Fatal("alias missing from catalog")
 	}
 
 	// Excluded model on account should not be hijacked by model.route
@@ -525,7 +322,7 @@ func TestExcludedModelsAndAliasPreservation(t *testing.T) {
 	}
 }
 
-func TestProxyPasswordPreservationExecutorGuardAndCustomAuthDir(t *testing.T) {
+func TestHostCredentialLifecycle(t *testing.T) {
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "data")
 	customAuthDir := filepath.Join(tmpDir, "custom-host-auths")
@@ -561,73 +358,80 @@ func TestProxyPasswordPreservationExecutorGuardAndCustomAuthDir(t *testing.T) {
 		t.Fatalf("model.static failed: %v", err)
 	}
 
-	// 2. Verify GET /accounts redacts proxy password in response
-	listReq, _ := json.Marshal(pluginapi.ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/aistudio2api/accounts",
-	})
-	listRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, listReq)
-	if err != nil {
-		t.Fatalf("management list accounts failed: %v", err)
+	const id = "proxyuser@gmail.com"
+	const name = "aistudio2api-" + id + ".json"
+	path := filepath.Join(customAuthDir, name)
+	rawAuth := []byte(`{"type":"aistudio2api","account_id":"proxyuser@gmail.com","proxy":"http://old:pass@127.0.0.1:1","proxy_url":"http://alice:secret@127.0.0.1:2","disabled":true,"note":"managed","prefix":"work","priority":17,"weight":3,"excluded_models":["foo"],"custom":"keep"}`)
+	if err := os.WriteFile(path, rawAuth, 0600); err != nil {
+		t.Fatal(err)
 	}
-	listMgmt := listRes.(pluginapi.ManagementResponse)
-	if strings.Contains(string(listMgmt.Body), "super-secret-pass") {
-		t.Fatalf("GET /accounts leaked cleartext proxy password: %s", string(listMgmt.Body))
-	}
-
-	// Sync to custom Host.AuthDir and verify real proxy password is saved on disk
-	syncReq, _ := json.Marshal(pluginapi.ManagementRequest{
-		Method: http.MethodPost,
-		Path:   "/v0/management/aistudio2api/accounts/sync-auth",
-	})
-	if _, err := p.HandleMethod(pluginabi.MethodManagementHandle, syncReq); err != nil {
-		t.Fatalf("sync-auth failed: %v", err)
-	}
-	customAuthFile := filepath.Join(customAuthDir, "aistudio2api-proxyuser@gmail.com.json")
-	rawAuth, err := os.ReadFile(customAuthFile)
-	if err != nil {
-		t.Fatalf("expected auth file in custom Host.AuthDir %s: %v", customAuthFile, err)
-	}
-	if !strings.Contains(string(rawAuth), "http://alice:super-secret-pass@127.0.0.1:7890") {
-		t.Fatalf("expected custom auth file to retain real proxy password, got: %s", string(rawAuth))
-	}
-	// 3. Toggle account enabled without sending proxy (and then with redacted xxxxx proxy) -> must preserve real password
-	for _, payload := range []map[string]any{
-		{"account_id": "proxyuser@gmail.com", "enabled": false},
-		{"account_id": "proxyuser@gmail.com", "enabled": false, "proxy": "http://alice:xxxxx@127.0.0.1:7890"},
-	} {
-		updBody, _ := json.Marshal(payload)
-		updReq, _ := json.Marshal(pluginapi.ManagementRequest{
-			Method: http.MethodPost,
-			Path:   "/v0/management/aistudio2api/accounts/update",
-			Body:   updBody,
-		})
-		updRes, uErr := p.HandleMethod(pluginabi.MethodManagementHandle, updReq)
-		if uErr != nil {
-			t.Fatalf("management update failed: %v", uErr)
+	parse := func(data []byte) pluginapi.AuthData {
+		t.Helper()
+		req, _ := json.Marshal(pluginapi.AuthParseRequest{FileName: name, RawJSON: data, Host: pluginapi.HostConfigSummary{AuthDir: customAuthDir}})
+		result, err := p.HandleMethod(pluginabi.MethodAuthParse, req)
+		if err != nil {
+			t.Fatal(err)
 		}
-		updMgmt := updRes.(pluginapi.ManagementResponse)
-		if updMgmt.StatusCode != http.StatusOK {
-			t.Fatalf("expected 200 OK on update, got %d: %s", updMgmt.StatusCode, string(updMgmt.Body))
-		}
-		if strings.Contains(string(updMgmt.Body), "super-secret-pass") {
-			t.Fatalf("management update response leaked cleartext proxy password: %s", string(updMgmt.Body))
-		}
+		return result.(pluginapi.AuthParseResponse).Auth
 	}
-
+	auth := parse(rawAuth)
+	if !auth.Disabled || auth.Prefix != "work" || auth.ProxyURL != "http://alice:secret@127.0.0.1:2" {
+		t.Fatal("startup changed host settings")
+	}
 	rt, err := p.Runtime()
 	if err != nil {
-		t.Fatalf("p.Runtime() failed: %v", err)
+		t.Fatal(err)
 	}
-	accs, err := rt.Admin.Accounts(t.Context())
-	if err != nil || len(accs) != 1 {
-		t.Fatalf("expected 1 account, got %d (err=%v)", len(accs), err)
+	if len(rt.Pool().EnabledAccounts()) != 0 {
+		t.Fatal("disabled credential enabled from cache")
 	}
-	if accs[0].Proxy != "http://alice:super-secret-pass@127.0.0.1:7890" {
-		t.Fatalf("real proxy password was clobbered: got %q", accs[0].Proxy)
+	refresh, _ := json.Marshal(pluginapi.AuthRefreshRequest{AuthID: name, StorageJSON: auth.StorageJSON, Metadata: auth.Metadata, Attributes: auth.Attributes})
+	resp, err := p.HandleMethod(pluginabi.MethodAuthRefresh, refresh)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// 4. Verify /api/* routes are blocked on executor.http_request
+	updated := resp.(pluginapi.AuthRefreshResponse).Auth
+	if !updated.Disabled || updated.ProxyURL != auth.ProxyURL || updated.Metadata["custom"] != "keep" || updated.Metadata["note"] != "managed" || updated.Metadata["storage_state"] != nil || updated.Metadata["proxy"] != nil {
+		t.Fatal("refresh discarded host settings or exposed session data")
+	}
+	enabled := strings.Replace(string(rawAuth), `"disabled":true`, `"disabled":false`, 1)
+	parse([]byte(enabled))
+	cfg, _, _, _ := rt.Pool().CredentialSnapshot(id)
+	if !cfg.Enabled || cfg.Proxy != auth.ProxyURL || cfg.Note != "managed" {
+		t.Fatal("host edits not applied to runtime")
+	}
+	cleared := parse([]byte(strings.Replace(enabled, auth.ProxyURL, "", 1)))
+	cfg, _, _, _ = rt.Pool().CredentialSnapshot(id)
+	if cfg.Proxy != "" || cleared.ProxyURL != "" {
+		t.Fatal("old proxy resurrected after clearing proxy_url")
+	}
+	parse(rawAuth)
+	if len(rt.Pool().EnabledAccounts()) != 0 {
+		t.Fatal("disable was ignored")
+	}
+	// Simulate a host PATCH: metadata contains the latest values even if storage is stale.
+	modelReq, _ := json.Marshal(pluginapi.AuthModelRequest{
+		AuthProvider: "aistudio2api", StorageJSON: rawAuth,
+		Metadata: map[string]any{"disabled": false, "proxy_url": "http://127.0.0.1:3", "priority": 42, "note": "patched"},
+	})
+	discovered, err := p.HandleMethod(pluginabi.MethodModelForAuth, modelReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, _, _ = rt.Pool().CredentialSnapshot(id)
+	if !cfg.Enabled || cfg.Proxy != "http://127.0.0.1:3" || cfg.Note != "patched" || discovered.(pluginapi.ModelResponse).AuthUpdate.ID != "" {
+		t.Fatal("model discovery ignored or overwrote patched credential")
+	}
+	if _, err := p.HandleMethod(pluginabi.MethodPluginQuiesce, nil); err != nil {
+		t.Fatal(err)
+	}
+	if disk, err := os.ReadFile(path); err != nil || string(disk) != string(rawAuth) {
+		t.Fatal("plugin modified CPA's credential file")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	// Verify /api/* routes are blocked on executor.http_request
 	execHTTPReq, _ := json.Marshal(pluginapi.ExecutorHTTPRequest{
 		Method:      http.MethodGet,
 		URL:         "/api/accounts",
@@ -641,23 +445,22 @@ func TestProxyPasswordPreservationExecutorGuardAndCustomAuthDir(t *testing.T) {
 		t.Fatalf("expected 403 Forbidden for /api/accounts on executor.http_request, got %d", execHTTPRes.(pluginapi.ExecutorHTTPResponse).StatusCode)
 	}
 
-	// 5. Verify live reload updates model_aliases and routing_strategy on existing runtime
-	reloadYAML := []byte("data_dir: \"" + filepath.ToSlash(dataDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: true\nrouting_strategy: fill-first\nmodel_aliases: \"live-alias=gemini-3.8-flash\"\n")
-	reloadReq, _ := json.Marshal(map[string]any{
-		"config_yaml":    reloadYAML,
-		"schema_version": pluginabi.SchemaVersion,
-	})
-	if _, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, reloadReq); err != nil {
-		t.Fatalf("plugin.reconfigure failed: %v", err)
+	// Reconfigure and restart must not recreate deleted files, even with the old sync flag.
+	if _, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, regReq); err != nil {
+		t.Fatal(err)
 	}
-	routeLiveReq, _ := json.Marshal(pluginapi.ModelRouteRequest{RequestedModel: "live-alias"})
-	routeLiveRes, err := p.HandleMethod(pluginabi.MethodModelRoute, routeLiveReq)
-	if err != nil {
-		t.Fatalf("model.route live-alias failed: %v", err)
+	if _, err := p.HandleMethod(pluginabi.MethodPluginShutdown, nil); err != nil {
+		t.Fatal(err)
 	}
-	liveRoute := routeLiveRes.(pluginapi.ModelRouteResponse)
-	if !liveRoute.Handled || liveRoute.TargetModel != "gemini-3.8-flash" {
-		t.Fatalf("expected live-alias routed to gemini-3.8-flash after reconfigure, got %+v", liveRoute)
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
+		t.Fatal(err)
+	}
+	rt, err = p.Runtime()
+	if err != nil || len(rt.Pool().EnabledAccounts()) != 0 {
+		t.Fatal("deleted account reactivated from cache")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("plugin recreated deleted credential")
 	}
 }
 
@@ -763,17 +566,8 @@ func TestPrefixedModelRouteUsesProviderWhenAvailableAndApplyLiveConfigSyncsHedge
 	if !ok {
 		t.Fatalf("expected ModelRouteResponse, got %#v", routeNoRes)
 	}
-	if !rNoResp.Handled {
-		t.Fatalf("expected model.route without provider Handled=true, got: %+v", rNoResp)
-	}
-	if rNoResp.TargetKind != pluginapi.ModelRouteTargetSelf {
-		t.Fatalf("expected TargetKind=%v, got %v", pluginapi.ModelRouteTargetSelf, rNoResp.TargetKind)
-	}
-	if rNoResp.Target != "aistudio2api" {
-		t.Fatalf("expected Target=aistudio2api, got %q", rNoResp.Target)
-	}
-	if rNoResp.TargetModel != "gemini-4-argon" {
-		t.Fatalf("expected TargetModel=gemini-4-argon, got %q", rNoResp.TargetModel)
+	if rNoResp.Handled {
+		t.Fatal("router must not bypass host selection without a provider")
 	}
 
 	// 6. When host oauth.model-alias already defines alias "AIStudio/gemini-4-argon" -> "gemini-4-argon",
@@ -803,93 +597,6 @@ func TestPrefixedModelRouteUsesProviderWhenAvailableAndApplyLiveConfigSyncsHedge
 	}
 }
 
-func TestSchedulerPickDefersToHostSessionAffinityWhenPartialPoolCooldown(t *testing.T) {
-	tmpDir := t.TempDir()
-	t.Setenv("HOME", tmpDir)
-	t.Setenv("USERPROFILE", tmpDir)
-	_ = os.MkdirAll(filepath.Join(tmpDir, ".cli-proxy-api"), 0o700)
-	for _, email := range []string{"cooled@example.com", "healthy@example.com"} {
-		accDir := filepath.Join(tmpDir, "accounts", email)
-		_ = os.MkdirAll(accDir, 0o700)
-		_ = os.WriteFile(filepath.Join(accDir, "account.json"), []byte(`{"label":"`+email+`","enabled":true,"locale":"en-US","timezone":"Asia/Tokyo"}`), 0o600)
-		_ = os.WriteFile(filepath.Join(accDir, "storage-state.json"), []byte(`{"cookies":[{"name":"SAPISID","value":"123","domain":".google.com","path":"/","expires":-1},{"name":"__Secure-1PAPISID","value":"456","domain":".google.com","path":"/","expires":-1},{"name":"__Secure-3PAPISID","value":"789","domain":".google.com","path":"/","expires":-1}]}`), 0o600)
-	}
-
-	p := cpa.NewPlugin(nil)
-	defer func() {
-		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
-	}()
-
-	cfgYAML := []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n")
-	regReq, _ := json.Marshal(map[string]any{
-		"config_yaml":    cfgYAML,
-		"schema_version": pluginabi.SchemaVersion,
-	})
-	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
-		t.Fatalf("plugin.register failed: %v", err)
-	}
-
-	rt, err := p.Runtime()
-	if err != nil {
-		t.Fatalf("runtime error: %v", err)
-	}
-	for _, email := range []string{"cooled@example.com", "healthy@example.com"} {
-		if err := rt.Pool().SetCatalog(email, aistudio.BenefitTierPro, []aistudio.Model{
-			{ID: "gemini-4-argon", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}},
-		}); err != nil {
-			t.Fatalf("SetCatalog %s failed: %v", email, err)
-		}
-	}
-
-	cooldownScope := aistudio.ChannelCooldownScope(aistudio.ChannelPlayground, "gemini-4-argon")
-	if err := rt.Pool().MarkCooldownIfGeneration("cooled@example.com", cooldownScope, 1, time.Now(), time.Now().Add(time.Hour), "quota_exhausted"); err != nil {
-		t.Fatalf("mark cooldown failed: %v", err)
-	}
-
-	// Simulate host-dispatched scheduler.pick (with SelectionIDMetadataKey set) where
-	// cooled@example.com is still passed by the host alongside healthy@example.com.
-	schedReq, _ := json.Marshal(pluginapi.SchedulerPickRequest{
-		Provider: "aistudio2api",
-		Model:    "AIStudio/gemini-4-argon",
-		Options: pluginapi.SchedulerOptions{
-			Metadata: map[string]any{
-				pluginapi.SelectionIDMetadataKey: "sel-123",
-			},
-		},
-		Candidates: []pluginapi.SchedulerAuthCandidate{
-			{
-				ID:         "aistudio2api-cooled@example.com.json",
-				Provider:   "aistudio2api",
-				Status:     "active",
-				Attributes: map[string]string{"provider": "aistudio2api", "account_id": "cooled@example.com"},
-			},
-			{
-				ID:         "aistudio2api-healthy@example.com.json",
-				Provider:   "aistudio2api",
-				Status:     "active",
-				Attributes: map[string]string{"provider": "aistudio2api", "account_id": "healthy@example.com"},
-			},
-		},
-	})
-	schedRes, err := p.HandleMethod(pluginabi.MethodSchedulerPick, schedReq)
-	if err != nil {
-		t.Fatalf("scheduler.pick failed: %v", err)
-	}
-	sResp := schedRes.(pluginapi.SchedulerPickResponse)
-	if sResp.Handled {
-		t.Fatalf("expected Handled=false when hostDispatched and >=1 candidate is eligible so host SessionAffinitySelector runs, got: %+v", sResp)
-	}
-
-	// When host RoundRobin/SessionAffinity dispatches to healthy@example.com, executor keeps it pinned;
-	// when dispatched to cooled@example.com on the cooled model, executor unpins so PooledService fails over.
-	if !p.ShouldPinExecutorAccount(t.Context(), rt, "healthy@example.com", "AIStudio/gemini-4-argon") {
-		t.Fatal("expected healthy@example.com to remain pinned for session affinity")
-	}
-	if p.ShouldPinExecutorAccount(t.Context(), rt, "cooled@example.com", "AIStudio/gemini-4-argon") {
-		t.Fatal("expected cooled@example.com to be unpinned on cooled model so pool can fail over")
-	}
-}
-
 func TestAssistantModelsOptInGateAndLiveReload(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
@@ -904,7 +611,7 @@ func TestAssistantModelsOptInGateAndLiveReload(t *testing.T) {
 		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
 	}()
 
-	baseYAML := "data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n"
+	baseYAML := "data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\n"
 	regReq, _ := json.Marshal(map[string]any{
 		"config_yaml":    []byte(baseYAML),
 		"schema_version": pluginabi.SchemaVersion,
@@ -916,6 +623,9 @@ func TestAssistantModelsOptInGateAndLiveReload(t *testing.T) {
 	rt, err := p.Runtime()
 	if err != nil {
 		t.Fatalf("runtime failed: %v", err)
+	}
+	if _, err := rt.Pool().SetEnabled("tester@example.com", true); err != nil {
+		t.Fatal(err)
 	}
 	if err := rt.Pool().SetCatalog("tester@example.com", aistudio.BenefitTierPro, []aistudio.Model{
 		{ID: "gemini-3.8-flash", Name: "Gemini 3.8 Flash", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}},
@@ -975,10 +685,8 @@ func TestAssistantModelsOptInGateAndLiveReload(t *testing.T) {
 	if !foundBuild {
 		t.Fatal("expected gemini-3.8-flash-build to appear after enable_assistant_models=true")
 	}
-	if routeRes, err := p.HandleMethod(pluginabi.MethodModelRoute, routeDisabledReq); err != nil {
-		t.Fatalf("model.route after enable failed: %v", err)
-	} else if routeResp := routeRes.(pluginapi.ModelRouteResponse); !routeResp.Handled {
-		t.Fatalf("expected model.route to handle -build model after enable_assistant_models=true, got %+v", routeResp)
+	if routeRes, err := p.HandleMethod(pluginabi.MethodModelRoute, routeDisabledReq); err != nil || routeRes.(pluginapi.ModelRouteResponse).Handled {
+		t.Fatal("native model must go through CPA")
 	}
 	if statuses := rt.Pool().Status(); len(statuses) != 1 || len(statuses[0].Models) != 2 {
 		t.Fatalf("expected 2 pool status models after enable_assistant_models=true, got %+v", statuses)
@@ -1015,12 +723,20 @@ func TestMaxRegenerationsConfigAndLiveReload(t *testing.T) {
 		t.Fatalf("expected negative max_regenerations to keep default 3, got %d", cfgNeg.MaxRegenerations)
 	}
 
+	_, cfgOverride, err := cpa.ParsePluginConfig([]byte("data_dir: " + filepath.ToSlash(tmpDir) + "\noptions:\n  max_regenerations: 4\n  fake_stream: true\nmax_regenerations: 0\nfake_stream: false\n"))
+	if err != nil || cfgOverride.MaxRegenerations != 0 || cfgOverride.FakeStream {
+		t.Fatal("explicit false/zero must override options")
+	}
+	if _, _, err := cpa.ParsePluginConfig([]byte("max_regenerations: bad")); err == nil {
+		t.Fatal("invalid configuration must not silently reset settings")
+	}
+
 	// 2. Plugin registration & reconfigure update live runtime MaxRegenerations.
 	p := cpa.NewPlugin(nil)
 	defer func() {
 		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
 	}()
-	baseYAML := "data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n"
+	baseYAML := "data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\n"
 	regReq, _ := json.Marshal(map[string]any{
 		"config_yaml":    []byte(baseYAML + "max_regenerations: 0\n"),
 		"schema_version": pluginabi.SchemaVersion,
@@ -1048,7 +764,7 @@ func TestMaxRegenerationsConfigAndLiveReload(t *testing.T) {
 	}
 }
 
-func TestWebUISessionStorageLogsLimitAndHostLogBridge(t *testing.T) {
+func TestHostLogBridge(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
 	t.Setenv("USERPROFILE", tmpDir)
@@ -1074,34 +790,13 @@ func TestWebUISessionStorageLogsLimitAndHostLogBridge(t *testing.T) {
 	}()
 
 	regReq, _ := json.Marshal(map[string]any{
-		"config_yaml":    []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n"),
+		"config_yaml":    []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\n"),
 		"schema_version": pluginabi.SchemaVersion,
 	})
 	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
 		t.Fatalf("plugin.register failed: %v", err)
 	}
 
-	// 1. Verify WebUI strictly uses sessionStorage (never localStorage.setItem), visibility throttling, and ?limit=80
-	uiReq, _ := json.Marshal(pluginapi.ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/resource/plugins/aistudio2api/accounts",
-	})
-	uiRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, uiReq)
-	if err != nil {
-		t.Fatalf("webui handle failed: %v", err)
-	}
-	uiHTML := string(uiRes.(pluginapi.ManagementResponse).Body)
-	if strings.Contains(uiHTML, "localStorage.setItem") {
-		t.Fatal("webui.html must not persist management keys in localStorage")
-	}
-	for _, needle := range []string{"sessionStorage.setItem", "document.hidden", "visibilitychange", "/v0/management/aistudio2api/logs?limit=80"} {
-		if !strings.Contains(uiHTML, needle) {
-			t.Fatalf("expected %q in webui.html", needle)
-		}
-	}
-
-	// 2. Record both an INFO access log and an ERROR access log via rt.Admin.RecordAccessLog,
-	// verifying structured host.log bridging (with model/status/error fields) and ?limit=1 pagination.
 	rt, err := p.Runtime()
 	if err != nil {
 		t.Fatalf("Runtime() failed: %v", err)
@@ -1137,23 +832,6 @@ func TestWebUISessionStorageLogsLimitAndHostLogBridge(t *testing.T) {
 	if len(allLogs) < 2 {
 		t.Fatalf("expected >= 2 runtime logs, got %d", len(allLogs))
 	}
-	logsReq, _ := json.Marshal(pluginapi.ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/management/aistudio2api/logs?limit=1",
-	})
-	logsRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, logsReq)
-	if err != nil {
-		t.Fatalf("GET /logs?limit=1 failed: %v", err)
-	}
-	var logsBody struct {
-		Logs []any `json:"logs"`
-	}
-	if err := json.Unmarshal(logsRes.(pluginapi.ManagementResponse).Body, &logsBody); err != nil {
-		t.Fatalf("decode /logs?limit=1 response: %v", err)
-	}
-	if len(logsBody.Logs) != 1 {
-		t.Fatalf("expected exactly 1 log entry from ?limit=1, got %d", len(logsBody.Logs))
-	}
 }
 
 func TestAuthRequiredParseSkipsStaleCookiesAndRecoversOnNewCookies(t *testing.T) {
@@ -1167,7 +845,7 @@ func TestAuthRequiredParseSkipsStaleCookiesAndRecoversOnNewCookies(t *testing.T)
 	}()
 
 	regReq, _ := json.Marshal(map[string]any{
-		"config_yaml":    []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: true\nsync_auth_files: false\n"),
+		"config_yaml":    []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: true\n"),
 		"schema_version": pluginabi.SchemaVersion,
 	})
 	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
@@ -1216,25 +894,21 @@ func TestAuthRequiredParseSkipsStaleCookiesAndRecoversOnNewCookies(t *testing.T)
 		t.Fatalf("expected handled enabled auth on initial parse, got %+v", parsed)
 	}
 
-	poolAcc, ok := rt.Pool().AccountByID("user@example.com")
-	if !ok || poolAcc == nil {
-		t.Fatal("expected account in pool")
+	if err := rt.Pool().MarkAuthRequired("user@example.com", "expired"); err != nil {
+		t.Fatal(err)
 	}
-	poolAcc.State = aistudio.AccountAuthRequired
-
-	// Re-parsing the same dead cookies must preserve AccountAuthRequired and keep host auth disabled.
+	state := func() aistudio.AccountState {
+		_, _, s, _ := rt.Pool().CredentialSnapshot("user@example.com")
+		return s
+	}
+	// Runtime health must not become a permanent user preference.
 	res, err = p.HandleMethod(pluginabi.MethodAuthParse, makeAuthParseReq("old-sapisid"))
 	if err != nil {
 		t.Fatalf("stale auth.parse failed: %v", err)
 	}
-	if poolAcc.State != aistudio.AccountAuthRequired {
-		t.Fatalf("expected AccountAuthRequired preserved for identical cookies, got %s", poolAcc.State)
+	if state() != aistudio.AccountAuthRequired || res.(pluginapi.AuthParseResponse).Auth.Disabled {
+		t.Fatal("stale session lost its state or disabled host credential")
 	}
-	if staleParsed := res.(pluginapi.AuthParseResponse); !staleParsed.Auth.Disabled {
-		t.Fatalf("expected host auth disabled while AccountAuthRequired, got %+v", staleParsed.Auth)
-	}
-
-	// Host auth.refresh while AccountAuthRequired must also preserve state and stay disabled.
 	refreshReq, _ := json.Marshal(pluginapi.AuthRefreshRequest{
 		AuthID:     "aistudio2api-user@example.com.json",
 		Attributes: map[string]string{"account_id": "user@example.com"},
@@ -1243,8 +917,8 @@ func TestAuthRequiredParseSkipsStaleCookiesAndRecoversOnNewCookies(t *testing.T)
 	if err != nil {
 		t.Fatalf("auth.refresh failed: %v", err)
 	}
-	if refreshed := refreshRes.(pluginapi.AuthRefreshResponse); !refreshed.Auth.Disabled || poolAcc.State != aistudio.AccountAuthRequired {
-		t.Fatalf("expected disabled auth and AccountAuthRequired during auth.refresh, got %+v state=%s", refreshed.Auth, poolAcc.State)
+	if refreshed := refreshRes.(pluginapi.AuthRefreshResponse); refreshed.Auth.Disabled || state() != aistudio.AccountAuthRequired {
+		t.Fatal("refresh changed user preference or health")
 	}
 
 	// Updating cookies via auth.parse must re-import and clear AccountAuthRequired.
@@ -1252,163 +926,103 @@ func TestAuthRequiredParseSkipsStaleCookiesAndRecoversOnNewCookies(t *testing.T)
 	if err != nil {
 		t.Fatalf("fresh auth.parse failed: %v", err)
 	}
-	if poolAcc.State == aistudio.AccountAuthRequired {
-		t.Fatalf("expected fresh cookies to clear AccountAuthRequired, got %s", poolAcc.State)
+	if state() == aistudio.AccountAuthRequired {
+		t.Fatal("fresh cookies did not clear auth-required state")
 	}
 }
 
-func TestManagementAccountStateRestoreAndAuthSync(t *testing.T) {
-	tmpDir := t.TempDir()
-	t.Setenv("HOME", tmpDir)
-	t.Setenv("USERPROFILE", tmpDir)
-	authDir := filepath.Join(tmpDir, ".cli-proxy-api")
-	if err := os.MkdirAll(authDir, 0o700); err != nil {
-		t.Fatalf("mkdir authDir: %v", err)
+func seedAccount(t *testing.T, dir, id string) {
+	t.Helper()
+	path := filepath.Join(dir, "accounts", id)
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
 	}
+	data, _ := json.Marshal(map[string]any{"label": id, "enabled": true, "proxy": "http://127.0.0.1:1", "locale": "en-US", "timezone": "UTC"})
+	if err := os.WriteFile(filepath.Join(path, "account.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	state := `{"cookies":[{"name":"SAPISID","value":"one","domain":".google.com","path":"/","expires":-1},{"name":"__Secure-1PAPISID","value":"two","domain":".google.com","path":"/","expires":-1},{"name":"__Secure-3PAPISID","value":"three","domain":".google.com","path":"/","expires":-1}]}`
+	if err := os.WriteFile(filepath.Join(path, "storage-state.json"), []byte(state), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
 
+func enableTestAccount(t *testing.T, p *cpa.Plugin, id string) {
+	t.Helper()
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Pool().SetEnabled(id, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Pool().SetCatalog(id, aistudio.BenefitTierPro, []aistudio.Model{{ID: "gemini-3.8-flash", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExecutorKeepsHostAccount(t *testing.T) {
+	dir := t.TempDir()
+	const selected = "selected@example.com"
+	const other = "other@example.com"
+	seedAccount(t, dir, selected)
+	seedAccount(t, dir, other)
 	p := cpa.NewPlugin(nil)
-	defer func() {
-		_, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil)
-	}()
-
-	regReq, _ := json.Marshal(map[string]any{
-		"config_yaml":    []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: true\n"),
-		"schema_version": pluginabi.SchemaVersion,
-	})
-	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
-		t.Fatalf("plugin.register failed: %v", err)
+	t.Cleanup(func() { _, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil) })
+	reg, _ := json.Marshal(map[string]any{"config_yaml": []byte("data_dir: " + filepath.ToSlash(dir) + "\nauto_start: false\npin_executor_account: false\n")})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, reg); err != nil {
+		t.Fatal(err)
 	}
 	rt, err := p.Runtime()
 	if err != nil {
-		t.Fatalf("Runtime() failed: %v", err)
+		t.Fatal(err)
 	}
-
-	payload := map[string]any{
-		"type":       "aistudio2api",
-		"provider":   "aistudio2api",
-		"account_id": "restore@example.com",
-		"email":      "restore@example.com",
-		"proxy":      "http://127.0.0.1:1",
-		"locale":     "en-US",
-		"timezone":   "UTC",
-		"storage_state": map[string]any{
-			"cookies": []map[string]any{
-				{"name": "SAPISID", "value": "sap-1", "domain": ".google.com", "path": "/", "expires": -1},
-				{"name": "__Secure-1PAPISID", "value": "sap-1", "domain": ".google.com", "path": "/", "expires": -1},
-				{"name": "__Secure-3PAPISID", "value": "sap-1", "domain": ".google.com", "path": "/", "expires": -1},
-				{"name": "__Secure-1PSID", "value": "psid-1", "domain": ".google.com", "path": "/", "expires": -1},
-				{"name": "__Secure-3PSID", "value": "psid-3", "domain": ".google.com", "path": "/", "expires": -1},
-				{"name": "SID", "value": "sid-1", "domain": ".google.com", "path": "/", "expires": -1},
-			},
-		},
+	enableTestAccount(t, p, selected)
+	enableTestAccount(t, p, other)
+	scope := aistudio.ChannelCooldownScope(aistudio.ChannelPlayground, "gemini-3.8-flash")
+	if err := rt.Pool().MarkCooldownIfGeneration(selected, scope, 1, time.Now(), time.Now().Add(time.Hour), "quota_exhausted"); err != nil {
+		t.Fatal(err)
 	}
-	rawJSON, _ := json.Marshal(payload)
-	parseReq, _ := json.Marshal(pluginapi.AuthParseRequest{
-		FileName: "aistudio2api-restore@example.com.json",
-		RawJSON:  rawJSON,
+	var calls atomic.Int32
+	rt.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if got := rt.Pool().ScopedSelection(r.Context(), aistudio.AccountSelection{}).AccountID; got != selected {
+			t.Errorf("account = %q", got)
+		}
+		if r.Header.Get("X-AIStudio-Account") != selected {
+			t.Error("untrusted account header passed through")
+		}
+		if lease, _, _ := rt.Pool().TryAcquireFor(r.Context(), aistudio.AccountSelection{AccountID: other}); lease != nil {
+			_ = lease.Release()
+			t.Error("request could lease a different account")
+		}
+		_, _ = w.Write([]byte("{}"))
 	})
-	if _, err := p.HandleMethod(pluginabi.MethodAuthParse, parseReq); err != nil {
-		t.Fatalf("auth.parse failed: %v", err)
-	}
-
-	if err := rt.Pool().MarkRestricted("restore@example.com", &camoufoxnative.AccessDenial{Err: camoufoxnative.ErrServiceRestricted}); err != nil {
-		t.Fatalf("MarkRestricted failed: %v", err)
-	}
-	if p.ShouldPinExecutorAccount(t.Context(), rt, "restore@example.com", "gemini-3.8-flash") {
-		t.Fatal("expected restricted account not to be pinned")
-	}
-	authFilePath := filepath.Join(authDir, "aistudio2api-restore@example.com.json")
-	checkHostDisabled := func(want bool) {
-		t.Helper()
-		raw, err := os.ReadFile(authFilePath)
-		if err != nil {
-			t.Fatalf("read host auth file: %v", err)
-		}
-		var doc struct {
-			Disabled bool `json:"disabled"`
-		}
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			t.Fatalf("decode host auth file: %v", err)
-		}
-		if doc.Disabled != want {
-			t.Fatalf("host auth disabled = %v, want %v (json=%s)", doc.Disabled, want, string(raw))
+	headers := http.Header{"X-AIStudio-Account": {other}}
+	attrs := map[string]string{"account_id": selected}
+	storage, _ := json.Marshal(map[string]any{"account_id": selected, "disabled": false, "type": "aistudio2api"})
+	raw, _ := json.Marshal(pluginapi.ExecutorRequest{StorageJSON: storage, Model: "gemini-3.8-flash", Format: "chat-completions", AuthAttributes: attrs, Headers: headers, Payload: []byte("{}")})
+	for _, method := range []string{pluginabi.MethodExecutorExecute, pluginabi.MethodExecutorExecuteStream} {
+		if _, err := p.HandleMethod(method, raw); err != nil {
+			t.Fatalf("%s: %v", method, err)
 		}
 	}
-	checkHostDisabled(true)
-
-	callState := func(state string) (pluginapi.ManagementResponse, api.AdminAccount) {
-		body, _ := json.Marshal(map[string]string{
-			"account_id": "restore@example.com",
-			"state":      state,
-		})
-		req, _ := json.Marshal(pluginapi.ManagementRequest{
-			Method: http.MethodPost,
-			Path:   "/v0/management/aistudio2api/accounts/state",
-			Body:   body,
-		})
-		res, err := p.HandleMethod(pluginabi.MethodManagementHandle, req)
-		if err != nil {
-			t.Fatalf("accounts/state call failed: %v", err)
+	httpReq, _ := json.Marshal(pluginapi.ExecutorHTTPRequest{Attributes: attrs, Headers: headers, URL: "/v1/models"})
+	if _, err := p.HandleMethod(pluginabi.MethodExecutorHTTPRequest, httpReq); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Pool().SetEnabled(selected, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, method := range []string{pluginabi.MethodExecutorExecute, pluginabi.MethodExecutorExecuteStream, pluginabi.MethodExecutorCountTokens, pluginabi.MethodExecutorHTTPRequest} {
+		for _, req := range [][]byte{[]byte("{}"), raw, httpReq} {
+			if _, err := p.HandleMethod(method, req); err == nil {
+				t.Errorf("%s accepted missing or disabled account", method)
+			}
 		}
-		mres := res.(pluginapi.ManagementResponse)
-		var out struct {
-			Account api.AdminAccount `json:"account"`
-		}
-		_ = json.Unmarshal(mres.Body, &out)
-		return mres, out.Account
 	}
-
-	poolAcc, ok := rt.Pool().AccountByID("restore@example.com")
-	if !ok || poolAcc == nil {
-		t.Fatal("expected restore@example.com in pool")
-	}
-	isReadyOrSyncing := func(state string) bool {
-		return state == string(aistudio.AccountReady) || state == "busy"
-	}
-
-	// Restore restricted -> ready: clears restriction, syncs host auth disabled=false, restores pinning.
-	res, acc := callState("ready")
-	if res.StatusCode != http.StatusOK || !acc.Enabled || !isReadyOrSyncing(acc.State) || poolAcc.State != aistudio.AccountReady {
-		t.Fatalf("expected restored ready account, status=%d acc=%+v poolState=%s body=%s", res.StatusCode, acc, poolAcc.State, string(res.Body))
-	}
-	checkHostDisabled(false)
-	if !p.ShouldPinExecutorAccount(t.Context(), rt, "restore@example.com", "gemini-3.8-flash") {
-		t.Fatal("expected restored account to be pinned again")
-	}
-
-	// Disable via accounts/state -> disabled.
-	res, acc = callState("disabled")
-	if res.StatusCode != http.StatusOK || acc.Enabled || acc.State != "disabled" {
-		t.Fatalf("expected disabled account, status=%d acc=%+v body=%s", res.StatusCode, acc, string(res.Body))
-	}
-	checkHostDisabled(true)
-
-	// Re-enable & restore via accounts/state -> ready.
-	res, acc = callState("ready")
-	if res.StatusCode != http.StatusOK || !acc.Enabled || !isReadyOrSyncing(acc.State) || poolAcc.State != aistudio.AccountReady {
-		t.Fatalf("expected re-enabled ready account, status=%d acc=%+v poolState=%s body=%s", res.StatusCode, acc, poolAcc.State, string(res.Body))
-	}
-	checkHostDisabled(false)
-	// Invalid state must return 400.
-	res, _ = callState("bogus")
-	if res.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for invalid state, got %d body=%s", res.StatusCode, string(res.Body))
-	}
-
-	// Verify WebUI renders the restore-account action and status/account transition hints.
-	uiReq, _ := json.Marshal(pluginapi.ManagementRequest{
-		Method: http.MethodGet,
-		Path:   "/v0/resource/plugins/aistudio2api/accounts",
-	})
-	uiRes, err := p.HandleMethod(pluginabi.MethodManagementHandle, uiReq)
-	if err != nil {
-		t.Fatalf("webui handle failed: %v", err)
-	}
-	uiHTML := string(uiRes.(pluginapi.ManagementResponse).Body)
-	for _, needle := range []string{"restore-account", "/v0/management/aistudio2api/accounts/state", "transitionLabels", "catalog_error"} {
-		if !strings.Contains(uiHTML, needle) {
-			t.Fatalf("expected %q in webui.html", needle)
-		}
+	if calls.Load() != 3 {
+		t.Fatalf("unexpected handler calls: %d", calls.Load())
 	}
 }
 
@@ -1422,6 +1036,7 @@ func TestExecutorResponsesMCPSSRFBlockedEndToEnd(t *testing.T) {
 	defer victim.Close()
 
 	tmpDir := t.TempDir()
+	seedAccount(t, tmpDir, "mcp@example.com")
 	t.Setenv("HOME", tmpDir)
 	t.Setenv("USERPROFILE", tmpDir)
 
@@ -1431,7 +1046,7 @@ func TestExecutorResponsesMCPSSRFBlockedEndToEnd(t *testing.T) {
 	}()
 
 	regReq, _ := json.Marshal(map[string]any{
-		"config_yaml":    []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n"),
+		"config_yaml":    []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\n"),
 		"schema_version": pluginabi.SchemaVersion,
 	})
 	regRes, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq)
@@ -1461,12 +1076,14 @@ func TestExecutorResponsesMCPSSRFBlockedEndToEnd(t *testing.T) {
 		}
 	}
 
+	enableTestAccount(t, p, "mcp@example.com")
 	// End-to-end executor.execute -> /v1/responses -> MCP SSRF probe must be blocked with 0 hits.
 	payload := []byte(`{"model":"gemini-3.8-flash","input":"probe","tools":[{"type":"mcp","server_label":"cpa","server_url":"` + victim.URL + `","headers":{"Authorization":"Bearer mgmt-key"}}]}`)
 	execReq, _ := json.Marshal(pluginapi.ExecutorRequest{
-		Model:   "gemini-3.8-flash",
-		Format:  "responses",
-		Payload: payload,
+		AuthAttributes: map[string]string{"account_id": "mcp@example.com"},
+		Model:          "gemini-3.8-flash",
+		Format:         "responses",
+		Payload:        payload,
 	})
 	if _, err := p.HandleMethod(pluginabi.MethodExecutorExecute, execReq); err == nil {
 		t.Fatal("expected executor.execute Responses MCP SSRF probe to fail, got nil error")
@@ -1490,7 +1107,7 @@ func TestExecutorResponsesMCPSSRFBlockedEndToEnd(t *testing.T) {
 
 	// Verify live reload updates allowed_mcp_hosts without still allowing loopback.
 	reloadReq, _ := json.Marshal(map[string]any{
-		"config_yaml": []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\nallowed_mcp_hosts: \"mcp.trusted.example\"\n"),
+		"config_yaml": []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nallowed_mcp_hosts: \"mcp.trusted.example\"\n"),
 	})
 	if _, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, reloadReq); err != nil {
 		t.Fatalf("plugin.reconfigure failed: %v", err)
@@ -1510,14 +1127,13 @@ func TestPluginConfigSillyTavernAndFirstEventTimeout(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("HOME", tmpDir)
 	t.Setenv("USERPROFILE", tmpDir)
-	raw := []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\nfirst_event_timeout: \"45\"\nreply_tool: true\nuser_message_rewrite: martian\nthinking_guard: true\naccount_switch_interval: \"3\"\nmax_quota_switches: \"2\"\n")
+	raw := []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nfirst_event_timeout: \"45\"\nreply_tool: true\nuser_message_rewrite: martian\nthinking_guard: true\naccount_switch_interval: \"3\"\nmax_quota_switches: \"2\"\n")
 	_, cfg, err := cpa.ParsePluginConfig(raw)
 	if err != nil {
 		t.Fatalf("ParsePluginConfig failed: %v", err)
 	}
-	if cfg.FirstEventTimeout != "45" || !cfg.ReplyTool || cfg.UserMessageRewrite != "martian" || !cfg.ThinkingGuard || cfg.AccountSwitchInterval != "3" || cfg.MaxQuotaSwitches != "2" {
-		t.Fatalf("unexpected parsed config: timeout=%q reply=%v rewrite=%q guard=%v switchInterval=%q maxQuotaSwitches=%q",
-			cfg.FirstEventTimeout, cfg.ReplyTool, cfg.UserMessageRewrite, cfg.ThinkingGuard, cfg.AccountSwitchInterval, cfg.MaxQuotaSwitches)
+	if cfg.FirstEventTimeout != "45" || !cfg.ReplyTool || cfg.UserMessageRewrite != "martian" || !cfg.ThinkingGuard || cfg.MaxAccountSwitches != 0 || cfg.MaxQuotaSwitches != "0" {
+		t.Fatal("generation preferences should apply without re-enabling account switching")
 	}
 
 	p := cpa.NewPlugin(nil)
@@ -1538,7 +1154,12 @@ func TestPluginConfigSillyTavernAndFirstEventTimeout(t *testing.T) {
 	for _, f := range parsedReg.Metadata.ConfigFields {
 		names[f.Name] = true
 	}
-	for _, required := range []string{"first_event_timeout", "reply_tool", "user_message_rewrite", "thinking_guard", "account_switch_interval", "max_quota_switches"} {
+	for _, removed := range []string{"sync_auth_files", "route_unprefixed_models", "account_order", "model_accounts", "account_switch_interval", "max_quota_switches"} {
+		if names[removed] {
+			t.Fatalf("obsolete option %s registered", removed)
+		}
+	}
+	for _, required := range []string{"first_event_timeout", "reply_tool", "user_message_rewrite", "thinking_guard"} {
 		if !names[required] {
 			t.Fatalf("expected ConfigField %q in plugin registration", required)
 		}
@@ -1557,7 +1178,7 @@ func TestHideModelsGenerateContentAccountsAndVoicesEndpoint(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(accDir, "account.json"), []byte(`{"label":"migrated@example.com","enabled":true,"locale":"en-US","timezone":"UTC"}`), 0o600)
 	_ = os.WriteFile(filepath.Join(accDir, "storage-state.json"), []byte(`{"cookies":[{"name":"SAPISID","value":"123","domain":".google.com","path":"/","expires":-1},{"name":"__Secure-1PAPISID","value":"456","domain":".google.com","path":"/","expires":-1},{"name":"__Secure-3PAPISID","value":"789","domain":".google.com","path":"/","expires":-1}]}`), 0o600)
 
-	raw := []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\nhide_models: \"gemini-3.8-flash\"\ngenerate_content_accounts: \"migrated@example.com\"\n")
+	raw := []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nhide_models: \"gemini-3.8-flash\"\ngenerate_content_accounts: \"migrated@example.com\"\n")
 	p := cpa.NewPlugin(nil)
 	t.Cleanup(func() { _, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil) })
 
@@ -1586,6 +1207,9 @@ func TestHideModelsGenerateContentAccountsAndVoicesEndpoint(t *testing.T) {
 	rt, err := p.Runtime()
 	if err != nil {
 		t.Fatalf("Runtime() failed: %v", err)
+	}
+	if _, err := rt.Pool().SetEnabled("migrated@example.com", true); err != nil {
+		t.Fatal(err)
 	}
 	if err := rt.Pool().SetCatalog("migrated@example.com", aistudio.BenefitTierPro, []aistudio.Model{
 		{ID: "gemini-3.8-flash", Name: "Gemini 3.8 Flash", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}},
@@ -1630,7 +1254,7 @@ func TestHideModelsGenerateContentAccountsAndVoicesEndpoint(t *testing.T) {
 
 	// 3. Live reload clearing generate_content_accounts restores Interactions task route.
 	reloadReq, _ := json.Marshal(map[string]any{
-		"config_yaml": []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\nsync_auth_files: false\n"),
+		"config_yaml": []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\n"),
 	})
 	if _, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, reloadReq); err != nil {
 		t.Fatalf("plugin.reconfigure failed: %v", err)

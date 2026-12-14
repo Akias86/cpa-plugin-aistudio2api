@@ -146,8 +146,12 @@ func (l *AccountLease) routeFor(route InteractionRouting) InteractionRouting {
 
 // ScopedSelection 把请求指定的账户、所用 API key 与模型绑定的账户并入选择，指定账户与绑定资源的选择不受模型绑定限制
 func (p *AccountPool) ScopedSelection(ctx context.Context, selection AccountSelection) AccountSelection {
-	if selection.AccountID == "" {
-		selection.AccountID = contextAccount(ctx)
+	if id := contextAccount(ctx); id != "" {
+		// A retry or a resource binding must not switch the caller's account.
+		if selection.AccountID != "" && selection.AccountID != id {
+			selection.AllowedAccountIDs = []string{}
+		}
+		selection.AccountID = id
 	}
 	key, _ := ctx.Value(apiKeyContextKey{}).(string)
 	p.mu.Lock()
