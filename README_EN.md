@@ -53,6 +53,8 @@ flowchart LR
 
 ## Installation
 
+Prebuilt packages are available only for **Windows and Linux**, both on x64 (`amd64`) and ARM64 (`arm64`).
+
 Maintained by [Akias86](https://github.com/Akias86), this fork uses the [original plugin](https://github.com/jianli9158/cpa-plugin-aistudio2api)'s ID `aistudio2api` and credential format. **Do not load both builds.** If you installed the original from the official store, back up the configuration and credentials, uninstall the original and restart the core. CPA blocks cross-source updates and uninstallation removes the plugin configuration.
 
 ### Install from the custom registry

@@ -29,12 +29,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: darwin/arm64+amd64
-            goos: darwin
-            goarch: all
-            os: macos-15
-            ext: .dylib
-            sm_platform: darwin-all
           - label: linux/amd64
             goos: linux
             goarch: amd64
@@ -107,8 +101,6 @@ jobs:
           path: |
             spidermonkey
             libwebp
-            spidermonkey-darwin-amd64
-            libwebp-darwin-amd64
           key: static-deps-${{ matrix.sm_platform }}-${{ env.SPIDERMONKEY_TAG }}-${{ env.LIBWEBP_TAG }}
 
       - name: Download Static Libraries (${{ matrix.sm_platform }})
@@ -116,13 +108,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p spidermonkey libwebp
-          if [ "${{ matrix.sm_platform }}" = "darwin-all" ]; then
-            mkdir -p spidermonkey-darwin-amd64 libwebp-darwin-amd64
-            curl -fsSL "https://github.com/Mag1cFall/firefox/releases/download/${SPIDERMONKEY_TAG}/spidermonkey-${SPIDERMONKEY_TAG}-darwin-arm64.tar.gz" | tar -xz -C spidermonkey
-            curl -fsSL "https://github.com/Mag1cFall/libwebp/releases/download/${LIBWEBP_TAG}/libwebp-${LIBWEBP_TAG}-darwin-arm64.tar.gz" | tar -xz -C libwebp
-            curl -fsSL "https://github.com/Mag1cFall/firefox/releases/download/${SPIDERMONKEY_TAG}/spidermonkey-${SPIDERMONKEY_TAG}-darwin-amd64.tar.gz" | tar -xz -C spidermonkey-darwin-amd64
-            curl -fsSL "https://github.com/Mag1cFall/libwebp/releases/download/${LIBWEBP_TAG}/libwebp-${LIBWEBP_TAG}-darwin-amd64.tar.gz" | tar -xz -C libwebp-darwin-amd64
-          elif [ "${{ matrix.sm_platform }}" = "windows-arm64" ] || [ "${{ matrix.sm_platform }}" = "linux-amd64-glibc228" ] || [ "${{ matrix.sm_platform }}" = "linux-arm64-glibc228" ]; then
+          if [ "${{ matrix.sm_platform }}" != "windows-amd64" ]; then
             curl -fsSL "https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/download/deps-v1/spidermonkey-${SPIDERMONKEY_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C spidermonkey
             curl -fsSL "https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/download/deps-v1/libwebp-${LIBWEBP_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C libwebp
           else
@@ -130,17 +116,17 @@ jobs:
             curl -fsSL "https://github.com/Mag1cFall/libwebp/releases/download/${LIBWEBP_TAG}/libwebp-${LIBWEBP_TAG}-${{ matrix.sm_platform }}.tar.gz" | tar -xz -C libwebp
           fi
 
-      - name: Run Go Vet & Unit Tests (Native Targets)
-        if: matrix.goos == 'darwin' || matrix.goos == 'linux'
+      - name: Run Go Vet & Unit Tests (Linux)
+        if: matrix.goos == 'linux'
         shell: bash
         run: |
           export CGO_ENABLED=1
           export CGO_CPPFLAGS="-I${PWD}/spidermonkey/include -I${PWD}/libwebp/include"
           export CGO_LDFLAGS="-L${PWD}/spidermonkey/lib -L${PWD}/libwebp/lib"
-          if [ "${{ matrix.goos }}" = "linux" ] && [ "${{ matrix.goarch }}" = "amd64" ]; then
+          if [ "${{ matrix.goarch }}" = "amd64" ]; then
             export CC="zig cc -target x86_64-linux-gnu.2.28"
             export CXX="zig c++ -target x86_64-linux-gnu.2.28"
-          elif [ "${{ matrix.goos }}" = "linux" ] && [ "${{ matrix.goarch }}" = "arm64" ]; then
+          elif [ "${{ matrix.goarch }}" = "arm64" ]; then
             export CC="zig cc -target aarch64-linux-gnu.2.28"
             export CXX="zig c++ -target aarch64-linux-gnu.2.28"
           fi
@@ -153,74 +139,45 @@ jobs:
           LIB_NAME="${PLUGIN_ID}${{ matrix.ext }}"
           export CGO_ENABLED=1
           export GOOS=${{ matrix.goos }}
-          if [ "${{ matrix.goos }}" = "darwin" ]; then
-            export MACOSX_DEPLOYMENT_TARGET="13.0"
-            LDFLAGS="-s -w -extldflags '-Wl,-exported_symbols_list,${PWD}/cmd/aistudio2api-plugin/exports_darwin.txt -Wl,-dead_strip'"
-
-            # 1. darwin/arm64 (native build + symbol verification + dlopen smoke test)
-            rm -rf out && mkdir -p out
-            export GOARCH=arm64
-            export CGO_CFLAGS="-O2 -mmacosx-version-min=13.0 -arch arm64"
-            export CGO_CXXFLAGS="-O2 -mmacosx-version-min=13.0 -arch arm64"
-            export CGO_CPPFLAGS="-I${PWD}/spidermonkey/include -I${PWD}/libwebp/include"
-            export CGO_LDFLAGS="-L${PWD}/spidermonkey/lib -L${PWD}/libwebp/lib -mmacosx-version-min=13.0 -arch arm64"
-            go build -trimpath -ldflags="${LDFLAGS}" -buildmode=c-shared -o "out/${LIB_NAME}" ./cmd/aistudio2api-plugin
-            nm -gU -arch arm64 "out/${LIB_NAME}"
-            test "$(nm -gU -arch arm64 "out/${LIB_NAME}" | wc -l | tr -d ' ')" = "5"
-            CPA_PLUGIN_LIB_PATH="${PWD}/out/${LIB_NAME}" go test -v ./internal/cpa -run TestDynamicLibraryDLOpenABI
-            zip -qj "${PLUGIN_ID}_${{ steps.ver.outputs.version }}_darwin_arm64.zip" "out/${LIB_NAME}" LICENSE
-
-            # 2. darwin/amd64 (cross-arch build + symbol verification)
-            rm -rf out && mkdir -p out
-            export GOARCH=amd64
-            export CGO_CFLAGS="-O2 -mmacosx-version-min=13.0 -arch x86_64"
-            export CGO_CXXFLAGS="-O2 -mmacosx-version-min=13.0 -arch x86_64"
-            export CGO_CPPFLAGS="-I${PWD}/spidermonkey-darwin-amd64/include -I${PWD}/libwebp-darwin-amd64/include"
-            export CGO_LDFLAGS="-L${PWD}/spidermonkey-darwin-amd64/lib -L${PWD}/libwebp-darwin-amd64/lib -mmacosx-version-min=13.0 -arch x86_64"
-            go build -trimpath -ldflags="${LDFLAGS}" -buildmode=c-shared -o "out/${LIB_NAME}" ./cmd/aistudio2api-plugin
-            nm -gU -arch x86_64 "out/${LIB_NAME}"
-            test "$(nm -gU -arch x86_64 "out/${LIB_NAME}" | wc -l | tr -d ' ')" = "5"
-            zip -qj "${PLUGIN_ID}_${{ steps.ver.outputs.version }}_darwin_amd64.zip" "out/${LIB_NAME}" LICENSE
-          else
-            mkdir -p out
-            ZIP_NAME="${PLUGIN_ID}_${{ steps.ver.outputs.version }}_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
-            export GOARCH=${{ matrix.goarch }}
-            export CGO_CPPFLAGS="-I${PWD}/spidermonkey/include -I${PWD}/libwebp/include"
-            export CGO_LDFLAGS="-L${PWD}/spidermonkey/lib -L${PWD}/libwebp/lib"
-            LDFLAGS="-s -w"
-            if [ "${{ matrix.goos }}" = "linux" ]; then
-              if [ "${{ matrix.goarch }}" = "amd64" ]; then
-                export CC="zig cc -target x86_64-linux-gnu.2.28"
-                export CXX="zig c++ -target x86_64-linux-gnu.2.28"
-              elif [ "${{ matrix.goarch }}" = "arm64" ]; then
-                export CC="zig cc -target aarch64-linux-gnu.2.28"
-                export CXX="zig c++ -target aarch64-linux-gnu.2.28"
-              fi
-              LDFLAGS="-s -w -extldflags '-Wl,--version-script=${PWD}/cmd/aistudio2api-plugin/exports_linux.map -Wl,--gc-sections'"
+          mkdir -p out
+          ZIP_NAME="${PLUGIN_ID}_${{ steps.ver.outputs.version }}_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
+          export GOARCH=${{ matrix.goarch }}
+          export CGO_CPPFLAGS="-I${PWD}/spidermonkey/include -I${PWD}/libwebp/include"
+          export CGO_LDFLAGS="-L${PWD}/spidermonkey/lib -L${PWD}/libwebp/lib"
+          LDFLAGS="-s -w"
+          if [ "${{ matrix.goos }}" = "linux" ]; then
+            if [ "${{ matrix.goarch }}" = "amd64" ]; then
+              export CC="zig cc -target x86_64-linux-gnu.2.28"
+              export CXX="zig c++ -target x86_64-linux-gnu.2.28"
+            elif [ "${{ matrix.goarch }}" = "arm64" ]; then
+              export CC="zig cc -target aarch64-linux-gnu.2.28"
+              export CXX="zig c++ -target aarch64-linux-gnu.2.28"
             fi
-            go build -trimpath -ldflags="${LDFLAGS}" -buildmode=c-shared -o "out/${LIB_NAME}" ./cmd/aistudio2api-plugin
-            if [ "${{ matrix.goos }}" = "linux" ]; then
-              readelf -d "out/${LIB_NAME}" | grep NEEDED
-              EXPORTED_SYMS=$(readelf --dyn-syms -W "out/${LIB_NAME}" | awk '($4 == "FUNC" || $4 == "OBJECT") && ($5 == "GLOBAL" || $5 == "WEAK") && $7 != "UND" { sub(/@@?.*/, "", $8); print $8 }' | grep -vE '^(_init|_fini|_edata|_end|__bss_start)$' | sort -u)
-              echo "EXPORTED_SYMS=${EXPORTED_SYMS}"
-              EXPECTED_SYMS=$(printf '%s\n' cliproxyPluginCall cliproxyPluginFree cliproxyPluginInit cliproxyPluginShutdown cliproxy_plugin_init | sort)
-              test "$EXPORTED_SYMS" = "$EXPECTED_SYMS"
-              BAD_GLIBC=$(readelf -V "out/${LIB_NAME}" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -u | awk -F_ '{
-                split($2, a, ".");
-                if ((a[1]+0) > 2 || ((a[1]+0) == 2 && (a[2]+0) > 28)) print $0
-              }')
-              echo "BAD_GLIBC=${BAD_GLIBC:-none}"
-              test -z "$BAD_GLIBC"
-              CPA_PLUGIN_LIB_PATH="${PWD}/out/${LIB_NAME}" go test -v ./internal/cpa -run TestDynamicLibraryDLOpenABI
-            fi
-            zip -qj "${ZIP_NAME}" "out/${LIB_NAME}" LICENSE
+            LDFLAGS="-s -w -extldflags '-Wl,--version-script=${PWD}/cmd/aistudio2api-plugin/exports_linux.map -Wl,--gc-sections'"
           fi
+          go build -trimpath -ldflags="${LDFLAGS}" -buildmode=c-shared -o "out/${LIB_NAME}" ./cmd/aistudio2api-plugin
+          if [ "${{ matrix.goos }}" = "linux" ]; then
+            readelf -d "out/${LIB_NAME}" | grep NEEDED
+            EXPORTED_SYMS=$(readelf --dyn-syms -W "out/${LIB_NAME}" | awk '($4 == "FUNC" || $4 == "OBJECT") && ($5 == "GLOBAL" || $5 == "WEAK") && $7 != "UND" { sub(/@@?.*/, "", $8); print $8 }' | grep -vE '^(_init|_fini|_edata|_end|__bss_start)$' | sort -u)
+            echo "EXPORTED_SYMS=${EXPORTED_SYMS}"
+            EXPECTED_SYMS=$(printf '%s\n' cliproxyPluginCall cliproxyPluginFree cliproxyPluginInit cliproxyPluginShutdown cliproxy_plugin_init | sort)
+            test "$EXPORTED_SYMS" = "$EXPECTED_SYMS"
+            BAD_GLIBC=$(readelf -V "out/${LIB_NAME}" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -u | awk -F_ '{
+              split($2, a, ".");
+              if ((a[1]+0) > 2 || ((a[1]+0) == 2 && (a[2]+0) > 28)) print $0
+            }')
+            echo "BAD_GLIBC=${BAD_GLIBC:-none}"
+            test -z "$BAD_GLIBC"
+            CPA_PLUGIN_LIB_PATH="${PWD}/out/${LIB_NAME}" go test -v ./internal/cpa -run TestDynamicLibraryDLOpenABI
+          fi
+          zip -qj "${ZIP_NAME}" "out/${LIB_NAME}" LICENSE
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: plugin-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: "${{ env.PLUGIN_ID }}_*_${{ matrix.goos }}_*.zip"
+          path: "${{ env.PLUGIN_ID }}_${{ steps.ver.outputs.version }}_${{ matrix.goos }}_${{ matrix.goarch }}.zip"
+          if-no-files-found: error
   release:
     name: Publish GitHub Release
     needs: build
@@ -237,12 +194,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd artifacts
-          sha256sum *.zip > checksums.txt
-          test "$(ls -1 *.zip | wc -l | tr -d ' ')" = "6"
+          packages=("${PLUGIN_ID}_${RELEASE_TAG#v}_"{linux,windows}_{amd64,arm64}.zip)
+          sha256sum "${packages[@]}" > checksums.txt
           cat checksums.txt
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" *.zip checksums.txt --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$RELEASE_TAG" "${packages[@]}" checksums.txt --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$RELEASE_TAG" *.zip checksums.txt --repo "$GITHUB_REPOSITORY" \
+            gh release create "$RELEASE_TAG" "${packages[@]}" checksums.txt --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" --title "$RELEASE_TAG" --generate-notes
           fi

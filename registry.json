@@ -4,7 +4,7 @@
     {
       "id": "aistudio2api",
       "name": "AIStudio2API Native",
-      "description": "Use Google AI Studio with CLIProxyAPI's native login, credential settings, account selection and quota views. No separate dashboard is required.",
+      "description": "Use Google AI Studio with CLIProxyAPI's native login, credential settings, account selection and quota views. No separate dashboard is required. Packages: Windows and Linux (x64 and ARM64).",
       "author": "Akias86",
       "version": "2.0.0",
       "repository": "https://github.com/Akias86/cpa-plugin-aistudio2api",
@@ -16,7 +16,7 @@
       ],
       "locales": {
         "zh-CN": {
-          "description": "在 CLIProxyAPI 中使用 Google AI Studio。登录、凭证管理、账号调度和配额查询均使用宿主入口，无需独立管理页面。"
+          "description": "在 CLIProxyAPI 中使用 Google AI Studio。登录、凭证管理、账号调度和配额查询均使用宿主入口，无需独立管理页面。仅提供 Windows 和 Linux 安装包（x64、ARM64）。"
         }
       }
     }

@@ -53,6 +53,8 @@ flowchart LR
 
 ## 安装方式
 
+预编译安装包仅提供 **Windows 和 Linux** 版本，均支持 x64（`amd64`）和 ARM64（`arm64`）。
+
 本分支由 [Akias86](https://github.com/Akias86) 维护，与 [原插件](https://github.com/jianli9158/cpa-plugin-aistudio2api) 共用插件 ID `aistudio2api` 和凭证格式。**不要同时加载两版。** 若已从官方商店安装原版，请先备份配置和凭证，再卸载原版并重启内核。CPA 不允许直接跨源更新，卸载会移除对应插件配置。
 
 ### 通过自建插件源安装
