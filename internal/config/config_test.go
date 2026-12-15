@@ -49,7 +49,7 @@ func TestMaxRegenerationsConfig(t *testing.T) {
 		{"5", 5},
 	} {
 		c := Default()
-		if err := configSetters["MAX_REGENERATIONS"](&c, tc.raw); err != nil {
+		if err := configFieldByKey["MAX_REGENERATIONS"].set(&c, tc.raw); err != nil {
 			t.Fatalf("set MAX_REGENERATIONS=%q failed: %v", tc.raw, err)
 		}
 		if c.MaxRegenerations != tc.want {
@@ -57,11 +57,11 @@ func TestMaxRegenerationsConfig(t *testing.T) {
 		}
 	}
 	cBad := Default()
-	if err := configSetters["MAX_REGENERATIONS"](&cBad, "abc"); err == nil {
+	if err := configFieldByKey["MAX_REGENERATIONS"].set(&cBad, "abc"); err == nil {
 		t.Fatalf("expected error for non-integer MAX_REGENERATIONS, got nil")
 	}
 	cNeg := Default()
-	if err := configSetters["MAX_REGENERATIONS"](&cNeg, "-1"); err != nil {
+	if err := configFieldByKey["MAX_REGENERATIONS"].set(&cNeg, "-1"); err != nil {
 		t.Fatalf("unexpected setter error for -1: %v", err)
 	}
 	if err := cNeg.Validate(); err == nil {

@@ -10,13 +10,13 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"golang.org/x/sync/errgroup"
 )
 
-// remoteMediaUserAgent 是下载外部媒体时声明的客户端标识
 const remoteMediaUserAgent = "AIStudio2API (+https://github.com/Mag1cFall/AIStudio2API)"
 
 var remoteMediaValidator = outboundValidator{
@@ -49,13 +49,14 @@ func remoteMediaProxy(address string) bool {
 	return false
 }
 
-// proxyDefaultPorts 为代理 URL 省略端口时各协议的端口
 var proxyDefaultPorts = map[string]string{"http": "80", "https": "443", "socks5": "1080", "socks5h": "1080"}
 
 // remoteMediaConcurrency 是一次请求同时下载的外部媒体 URL 数上限
 const remoteMediaConcurrency = 4
 
-// inlineRemoteMedia 把内容中 http(s) URL 形式的文件引用下载为内联媒体，同一 URL 只下载一次，不同 URL 最多 remoteMediaConcurrency 个同时下载，一个失败时取消其余下载，Gemini Files API 的文件 URI 保持文件引用
+// inlineRemoteMedia 将内容中的 http(s) 文件引用并发下载并替换为内联媒体
+// 同一 URL 去重只下载一次，不同 URL 并发上限为 remoteMediaConcurrency，任一失败即取消其余下载
+// Gemini Files API 的文件 URI 保持原样不下载
 func inlineRemoteMedia(ctx context.Context, contents []aistudio.Content) error {
 	var parts []*aistudio.Part
 	// first 是每个 URL 第一次出现的片段，下载时取它声明的 MIME
@@ -98,7 +99,6 @@ func inlineRemoteMedia(ctx context.Context, contents []aistudio.Content) error {
 	return nil
 }
 
-// remoteMediaURL 返回值是否为 http 或 https URL
 func remoteMediaURL(value string) bool {
 	lower := strings.ToLower(value)
 	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
@@ -115,7 +115,8 @@ func checkRemoteMediaAddress(address netip.Addr) error {
 	return CheckPublicIP(address)
 }
 
-// downloadRemoteMedia 在请求 context 内下载外部媒体，MIME 依次取响应 Content-Type、声明值与内容判断
+// downloadRemoteMedia 下载外部媒体并规范化图片负载，单文件大小上限为 openAIFileMaxBytes
+// MIME 优先取非八位字节流的响应 Content-Type，其次按声明值、URL 文件名与内容嗅探判定
 func downloadRemoteMedia(ctx context.Context, rawURL string, declared string) (*aistudio.Blob, error) {
 	if _, _, err := remoteMediaValidator.validateURL(ctx, rawURL); err != nil {
 		return nil, err
@@ -150,6 +151,6 @@ func downloadRemoteMedia(ctx context.Context, rawURL string, declared string) (*
 	if err != nil || mimeType == "application/octet-stream" || mimeType == "binary/octet-stream" {
 		mimeType = declared
 	}
-	mimeType, data = normalizeImagePayload(attachmentMIME(mimeType, "", data), data)
+	mimeType, data = normalizeImagePayload(attachmentMIME(mimeType, path.Base(response.Request.URL.Path), data), data)
 	return &aistudio.Blob{MIME: mimeType, Data: data}, nil
 }

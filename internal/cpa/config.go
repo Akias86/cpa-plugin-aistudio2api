@@ -12,7 +12,7 @@ import (
 
 const (
 	PluginID      = "aistudio2api"
-	PluginVersion = "2.0.0"
+	PluginVersion = "2.1.0"
 	ProviderID    = "aistudio2api"
 )
 
@@ -44,6 +44,7 @@ type PluginConfig struct {
 	GoogleSearch            *bool    `json:"google_search" yaml:"google_search"`
 	EnableAssistantModels   *bool    `json:"enable_assistant_models" yaml:"enable_assistant_models"`
 	BuildChatModels         *bool    `json:"build_chat_models" yaml:"build_chat_models"`
+	BuildChatProtocol       string   `json:"build_chat_protocol" yaml:"build_chat_protocol"`
 	HideModels              string   `json:"hide_models" yaml:"hide_models"`
 	GenerateContentAccounts string   `json:"generate_content_accounts" yaml:"generate_content_accounts"`
 	ContinuationRewrite     *bool    `json:"continuation_rewrite" yaml:"continuation_rewrite"`
@@ -117,7 +118,7 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 	}
 
 	warmWorkers := 2
-	if pcfg.WarmWorkers != nil && *pcfg.WarmWorkers >= 1 {
+	if pcfg.WarmWorkers != nil && *pcfg.WarmWorkers >= 0 {
 		warmWorkers = *pcfg.WarmWorkers
 	}
 	maxActive := 5
@@ -207,6 +208,14 @@ func ParsePluginConfig(raw []byte) (PluginConfig, config.Config, error) {
 	}
 	cfg.EnableAssistantModels = enableAssistant
 	cfg.BuildChatModels = enableAssistant
+	protocol := strings.TrimSpace(pcfg.BuildChatProtocol)
+	if protocol == "" {
+		protocol = strings.TrimSpace(os.Getenv("BUILD_CHAT_PROTOCOL"))
+	}
+	switch mode := strings.ToLower(protocol); mode {
+	case config.BuildChatProtocolAgency, config.BuildChatProtocolLegacy:
+		cfg.BuildChatProtocol = mode
+	}
 	hideModels := strings.TrimSpace(pcfg.HideModels)
 	if hideModels == "" {
 		hideModels = strings.TrimSpace(os.Getenv("HIDE_MODELS"))

@@ -115,13 +115,36 @@ type Options struct {
 	Proxy            string
 	ProxyBypass      string
 	Headless         bool
+	SharedBrowser    bool
+	liveView         bool
 	AuthUser         int
 	CacheDirectory   string
 	ReadyTimeout     time.Duration
 	Log              io.Writer
 	StartupProgress  func(StartupStage)
+	// PageReady 在 SpiderMonkey 后端页面就绪（公共协议头与目录可用、WAA 尚未就绪）时调用一次，调用前账户页面已登记到页面注册表
+	PageReady func()
 	// RefreshCookies 在重建 WAA VM 前刷新即将到期的 DBSC 绑定 Cookie，为空时跳过
 	RefreshCookies func(context.Context) error
+}
+
+type prewarmNavigateGateKey struct{}
+
+// WithPrewarmNavigateGate 在 ctx 中附带预热阶段同出口页面导航的串行闸门，只作用于预热载入，不进入请求路径
+func WithPrewarmNavigateGate(ctx context.Context, acquire func(context.Context) (func(), error)) context.Context {
+	if acquire == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, prewarmNavigateGateKey{}, acquire)
+}
+
+// AcquirePrewarmNavigate 若 ctx 附带预热导航闸门则取得名额并返回释放函数，否则返回 nil
+func AcquirePrewarmNavigate(ctx context.Context) (func(), error) {
+	acquire, _ := ctx.Value(prewarmNavigateGateKey{}).(func(context.Context) (func(), error))
+	if acquire == nil {
+		return nil, nil
+	}
+	return acquire(ctx)
 }
 
 // FrontendBundle 表示地址是官网前端主程序，即页面以 base-js 载入的 boq-makersuite 脚本 m=_b 模块
@@ -129,19 +152,29 @@ func FrontendBundle(address *url.URL) bool {
 	return strings.EqualFold(address.Hostname(), "www.gstatic.com") && strings.Contains(address.Path, "/boq-makersuite/_/js/") && strings.HasSuffix(address.Path, "/m=_b")
 }
 
-// PageCatalog 是会话页面载入时 GetLoggingContext、GetAiStudioBenefitTier 与 ListModels 的响应正文
+// PageCatalog 是会话页面载入时 GetLoggingContext、GetAiStudioBenefitTier 与 ListModels 的响应正文与页面启动元数据
 type PageCatalog struct {
 	Logging []byte
 	Tier    []byte
 	Models  []byte
 	// Bundle 是页面载入的官网前端主程序地址
 	Bundle string
+	// BuildAgency 是页面启动数据 TSDtV 中标志 45831005 的取值，未出现或非布尔时为 nil
+	BuildAgency *bool
+	// InteractionModels 是页面启动数据 TSDtV 中标志 45898955 列出的模型名（models/<ID>）
+	// InteractionBackground 是标志 45898956 的取值
+	InteractionModels     []string
+	InteractionBackground bool
+	// DefaultModel 是页面启动数据 TSDtV 中标志 45863024 的默认对话模型名（models/<ID>），缺失时为空
+	DefaultModel string
 }
 
 // State 返回 WAA runtime 的当前页面与 bootstrap 结果
 type State struct {
 	PID         int
 	PageURL     string
+	// PageModel 是页面载入后实际选中的对话模型 ID（不含 models/ 前缀）
+	PageModel   string
 	UserAgent   string
 	SnapshotKey string
 	Headers     http.Header
@@ -165,4 +198,21 @@ func (v *LiveView) Close() {}
 
 func HasDisplay() bool {
 	return false
+}
+
+// windowsChromeHeight 为 Windows 版 Camoufox 顶部浏览器界面的 CSS 像素高度
+const windowsChromeHeight = 85
+
+// pointerMoveDuration 是可信指针从别处移到目标元素所用的基准毫秒数
+const pointerMoveDuration = 120
+
+func number(value any) (float64, bool) {
+	switch item := value.(type) {
+	case float64:
+		return item, true
+	case int:
+		return float64(item), true
+	default:
+		return 0, false
+	}
 }

@@ -663,11 +663,14 @@ func TestAssistantModelsOptInGateAndLiveReload(t *testing.T) {
 
 	// Live reload with enable_assistant_models: true exposes -build with risk warning.
 	reloadReq, _ := json.Marshal(map[string]any{
-		"config_yaml":    []byte(baseYAML + "enable_assistant_models: true\n"),
+		"config_yaml":    []byte(baseYAML + "enable_assistant_models: true\nbuild_chat_protocol: agency\nwarm_workers: 0\n"),
 		"schema_version": pluginabi.SchemaVersion,
 	})
 	if _, err := p.HandleMethod(pluginabi.MethodPluginReconfigure, reloadReq); err != nil {
 		t.Fatalf("plugin.reconfigure failed: %v", err)
+	}
+	if rt.Config.BuildChatProtocol != "agency" || rt.WarmWorkerTarget() != 0 {
+		t.Fatalf("live protocol = %q, warm target = %d", rt.Config.BuildChatProtocol, rt.WarmWorkerTarget())
 	}
 	staticEnabledRes, err := p.HandleMethod(pluginabi.MethodModelStatic, nil)
 	if err != nil {
@@ -961,6 +964,69 @@ func enableTestAccount(t *testing.T, p *cpa.Plugin, id string) {
 	}
 }
 
+func TestHostEditsKeepRenewedSession(t *testing.T) {
+	const id = "renew@example.com"
+	dir := t.TempDir()
+	seedAccount(t, dir, id)
+	p := cpa.NewPlugin(nil)
+	t.Cleanup(func() { _, _ = p.HandleMethod(pluginabi.MethodPluginShutdown, nil) })
+	reg, _ := json.Marshal(map[string]any{"config_yaml": []byte("data_dir: " + filepath.ToSlash(dir) + "\nauto_start: false\n")})
+	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, reg); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, initial, _, _ := rt.Pool().CredentialSnapshot(id)
+	parse := func(key, note string) pluginapi.AuthData {
+		t.Helper()
+		state := initial
+		state.Cookies = append([]aistudio.StateCookie(nil), initial.Cookies...)
+		state.Cookies[0].Value = key
+		doc, _ := json.Marshal(map[string]any{
+			"type": cpa.ProviderID, "email": id, "note": note, "proxy_url": "http://127.0.0.1:1",
+			"storage_state": state,
+		})
+		req, _ := json.Marshal(pluginapi.AuthParseRequest{RawJSON: doc})
+		result, err := p.HandleMethod(pluginabi.MethodAuthParse, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.(pluginapi.AuthParseResponse).Auth
+	}
+	parse("one", "initial")
+	lease, err := rt.Pool().AcquireAccount(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = lease.RefreshStorageState(lease.AuthGeneration(), func(state *aistudio.StorageState) error {
+		state.Cookies[0].Value = "renewed"
+		return nil
+	}, func() error { return nil })
+	if releaseErr := lease.Release(); err != nil || releaseErr != nil {
+		t.Fatalf("renewal: %v, release: %v", err, releaseErr)
+	}
+	auth := parse("one", "edited")
+	cfg, state, _, _ := rt.Pool().CredentialSnapshot(id)
+	if cfg.Note != "edited" || state.Cookies[0].Value != "renewed" {
+		t.Fatal("editing a host field rolled back the renewed session")
+	}
+	refresh, _ := json.Marshal(pluginapi.AuthRefreshRequest{AuthID: auth.ID, StorageJSON: auth.StorageJSON})
+	result, err := p.HandleMethod(pluginabi.MethodAuthRefresh, refresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := result.(pluginapi.AuthRefreshResponse).Auth
+	if !strings.Contains(string(updated.StorageJSON), "renewed") || updated.Metadata["note"] != "edited" || updated.Metadata["storage_state"] != nil {
+		t.Fatal("refresh did not return the renewed session privately to CPA")
+	}
+	parse("new-login", "edited")
+	if _, err := p.HandleMethod(pluginabi.MethodAuthRefresh, refresh); err == nil {
+		t.Fatal("stale refresh could overwrite a newer login")
+	}
+}
+
 func TestExecutorKeepsHostAccount(t *testing.T) {
 	dir := t.TempDir()
 	const selected = "selected@example.com"
@@ -988,6 +1054,9 @@ func TestExecutorKeepsHostAccount(t *testing.T) {
 		calls.Add(1)
 		if got := rt.Pool().ScopedSelection(r.Context(), aistudio.AccountSelection{}).AccountID; got != selected {
 			t.Errorf("account = %q", got)
+		}
+		if rt.Pool().HasOtherDriveEligibleAccount(r.Context(), aistudio.AccountSelection{}, map[string]struct{}{selected: {}}) {
+			t.Error("Drive fallback considered an account outside the CPA credential")
 		}
 		if r.Header.Get("X-AIStudio-Account") != selected {
 			t.Error("untrusted account header passed through")
@@ -1198,7 +1267,7 @@ func TestHideModelsGenerateContentAccountsAndVoicesEndpoint(t *testing.T) {
 	for _, f := range parsedReg.Metadata.ConfigFields {
 		fields[f.Name] = true
 	}
-	for _, required := range []string{"hide_models", "generate_content_accounts"} {
+	for _, required := range []string{"hide_models", "generate_content_accounts", "build_chat_protocol"} {
 		if !fields[required] {
 			t.Fatalf("expected ConfigField %q in plugin registration", required)
 		}
@@ -1281,6 +1350,17 @@ func TestHideModelsGenerateContentAccountsAndVoicesEndpoint(t *testing.T) {
 	rt.PublicHandler().ServeHTTP(rec404, req404)
 	if rec404.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown voice, got %d %s", rec404.Code, rec404.Body.String())
+	}
+
+	for _, endpoint := range []struct{ method, path string }{
+		{http.MethodPost, "/v1/audio/transcriptions"},
+		{http.MethodGet, "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"},
+	} {
+		rec := httptest.NewRecorder()
+		rt.PublicHandler().ServeHTTP(rec, httptest.NewRequest(endpoint.method, "http://aistudio2api.local"+endpoint.path, nil))
+		if rec.Code == http.StatusNotFound {
+			t.Errorf("missing internal endpoint %s", endpoint.path)
+		}
 	}
 
 	// 5. DropUnsupportedAssistantMedia keeps thought signatures & supported MIME, drops unsupported MIME.

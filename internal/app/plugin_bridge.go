@@ -23,6 +23,8 @@ func WithPinnedAccountID(ctx context.Context, accountID string) context.Context 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// Drive fallback clears the preferred ID but still respects the request's allowed accounts.
+	ctx = aistudio.ContextWithAccountScope(ctx, []string{accountID})
 	ctx = aistudio.ContextWithAccount(ctx, accountID)
 	return context.WithValue(ctx, pinnedAccountContextKey{}, accountID)
 }
@@ -71,6 +73,8 @@ func NewPluginRuntime(ctx context.Context, cfg config.Config) (*PluginRuntime, e
 		}
 	}
 	handler := api.NewHandler(mgr, api.Config{
+		APIKeys:             mgr.currentAPIKey,
+		APIKeyState:         mgr.currentAPIKeyState,
 		Admin:               mgr,
 		MediaDir:            mediaDir,
 		VoicesDir:           voicesDir,
@@ -237,6 +241,9 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 	if ts, ok := cur.service.(*trackedService); ok && ts != nil {
 		ts.ApplyHotConfig(cfg)
 		ts.discoverHiddenModels.Store(cfg.DiscoverHiddenModels)
+		accounts := apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts)
+		cur.service.SetAPIKeyAccounts(accounts)
+		rt.Manager.setAPIKey(cfg.ProxyAPIKey, accounts)
 		rt.Manager.settings.Store(requestSettingsOf(cfg))
 		if pooled, ok := ts.service.(*aistudio.PooledService); ok && pooled != nil {
 			maxRegenerations := cfg.MaxRegenerations
@@ -250,6 +257,11 @@ func (rt *PluginRuntime) ApplyLiveConfig(cfg config.Config) {
 			ts.pool.SetModelAccounts(modelAccounts(cfg.ModelAccounts))
 			ts.pool.SetAssistantEnabled(cfg.EnableAssistantModels)
 			ts.pool.SetGenerateContentAccounts(config.AccountList(cfg.GenerateContentAccounts))
+			if cfg.BuildChatModels && cfg.EnableAssistantModels {
+				ts.pool.SetBuildChatAccounts(config.AccountList(cfg.BuildChatAccounts))
+			} else {
+				ts.pool.SetBuildChatAccounts(nil)
+			}
 		}
 	}
 }

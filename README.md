@@ -24,7 +24,9 @@
 ---
 ## 核心特性
 
-- **进程内 SpiderMonkey BotGuard WAA 引擎**：直接将 Firefox 158 SpiderMonkey C++ 引擎静态链接进动态库（`.dylib` / `.so` / `.dll`），在 CLIProxyAPI 进程内毫秒级完成 Google BotGuard WAA 字节码解释与签名生成，无需安装 Python、Node.js、Playwright 或无头浏览器。
+Native 2.1.0 基于 [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) 和 [原插件 v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0)，同步了多账号引擎共享、会话续签、附件内存优化、Nano Banana 3 和语音转录。实际可用的模型和 API 取决于账号目录和 CPA 暴露的接口。插件内置的 Live WebSocket 和转录处理器不会自动为宿主新增路由。
+
+- **进程内 SpiderMonkey BotGuard WAA 引擎**：直接将 Firefox 159 SpiderMonkey C++ 引擎静态链接进动态库（`.dylib` / `.so` / `.dll`），在 CLIProxyAPI 进程内毫秒级完成 Google BotGuard WAA 字节码解释与签名生成，无需安装 Python、Node.js、Playwright 或无头浏览器。
 - **Playground + Build 通道完整支持**：
   - **Playground 通道**（`MakerSuiteService/GenerateContent`）：支持 `gemini-3.8-flash`、`gemini-4-argon`、`gemini-2.5-pro`、`gemini-2.5-flash`、Imagen、Veo、TTS、Decision 等全部模型及思考等级后缀（`-minimal` / `-low` / `-medium` / `-high` / `-xhigh` / `-max`）。
   - **Build 代理通道**：支持 Build 代理通道与隐藏模型发现；高风控 `-build` 代码助手模型默认受保护禁用，需设置 `enable_assistant_models: true` 才会开放目录与路由。
@@ -44,7 +46,7 @@ flowchart LR
         Router["CPA-selected credential"] --> Runtime["AIStudio2API Runtime Manager"]
         Runtime --> Pool["Session cache & cooldowns"]
         Runtime --> SM["In-Process SpiderMonkey VM (BotGuard WAA)"]
-        UTLS["Firefox 158 uTLS / HTTP2 / HTTP3 Client"]
+        UTLS["Firefox 159 uTLS / HTTP2 / HTTP3 Client"]
     end
     UTLS -->|"MakerSuite RPC (GenerateContent / CodeAssistantOffline)"| Google["Google AI Studio Upstream"]
 ```
@@ -118,7 +120,7 @@ plugins:
 | `waa_backend` | `enum` | `"spidermonkey"` | BotGuard WAA 运行时后端（固定为进程内 `"spidermonkey"` 引擎，无需外部浏览器） |
 | `data_dir` | `string` | `"~/.aistudio2api"` | 会话、冷却和模型目录缓存；含敏感登录数据，请勿与宿主凭证目录混用 |
 | `proxy` | `string` | `""` | 默认上游代理。单个凭证的 `proxy_url` 优先，清空后恢复默认代理 |
-| `warm_workers` | `int` | `2` | 常驻预热的 WAA Worker 数量 |
+| `warm_workers` | `int` | `2` | 常驻预热的 WAA Worker 数量；设为 `0` 时不预热，收到请求后按需启动 |
 | `max_active_workers` | `int` | `5` | 最大活跃 WAA Worker 数量 |
 | `per_account_concurrency` | `int` | `2` | 单 Google 账号最大并发生成请求数 |
 | `fake_stream` | `bool` | `false` | 伪流式开关：开启后向上游使用非流式完整收集响应后再向客户端流式下发事件 |
@@ -128,6 +130,7 @@ plugins:
 | `first_event_hedge` | `string` | `"auto"` | 首包超时并发备用请求策略（`auto` 按近期首包耗时自适应，或填写秒数如 `"6s"`，`off` 关闭） |
 | `first_event_hedge_models` | `string` | `"gemini-4-argon"` | 启用首包并发备用请求的目标模型列表（逗号分隔，`*` 表示全部模型） |
 | `enable_assistant_models` | `bool` | `false` | 是否开启高风控 `-build` 写代码助手通道（默认关闭以防账号被 Google 封禁，仅建议测试账号开启） |
+| `build_chat_protocol` | `enum` | `"auto"` | 已启用的 `-build` 模型使用的协议：`auto` 自动选择、`agency` 多轮工具调用、`legacy` 旧版。不会开启模型或另行选择账号 |
 | `allowed_mcp_hosts` | `string` | `""` | 管理员允许宿主连接的受信任 MCP 服务器主机/源白名单（逗号分隔，例如 `mcp.example.com,*.trusted.example.com`；默认留空禁用宿主侧 MCP 连接，并始终禁止非公网 IP 与非白名单重定向） |
 | `allowed_webhook_hosts` | `string` | `""` | 管理员允许投递后台交互 Webhook 的受信任主机/源白名单（逗号分隔；默认留空禁用 Webhook 出站投递，并始终禁止非公网 IP 与重定向） |
 | `first_event_timeout` | `string` | `"off"` | 单次尝试从取得账户起等待上游首个事件的超时时间（`off` 不限制，或填写正整数秒如 `"30"`；跨账号重试由宿主决定） |

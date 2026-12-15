@@ -22,6 +22,8 @@ type managedService interface {
 	ApplyCapacity(warmTarget int, maxActive int, startupConcurrency int, perAccountConcurrency int)
 	SetAPIKeyAccounts(map[string][]string)
 	SetRequestPolicy(mapping []config.ModelAlias, maxAccountSwitches int)
+	ApplyHotConfig(config.Config)
+	ApplyChannelsAndHidden(config.Config)
 }
 
 // generationAdmin 表示进程级管理器转交给当前生成服务的管理操作
@@ -118,6 +120,8 @@ type runtimeManager struct {
 	initial *runtimeGeneration
 	// settings 是已保存的只决定新请求行为的设置
 	settings atomic.Pointer[requestSettings]
+	// apiKey 是当前生效的本地 API 密钥与各密钥绑定的账户，保存后原子整体替换
+	apiKey atomic.Pointer[apiKeySnapshot]
 }
 
 // newRuntimeManager 创建进程级管理器与初始生成服务
@@ -137,7 +141,9 @@ func newRuntimeManager(
 		requests.close()
 		return nil, err
 	}
-	generation.service.SetAPIKeyAccounts(apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts, cfg))
+	accounts := apiKeyAccounts(cfg.ProxyAPIKey, cfg.APIKeyAccounts)
+	generation.service.SetAPIKeyAccounts(accounts)
+	manager.setAPIKey(cfg.ProxyAPIKey, accounts)
 	manager.current = generation
 	manager.wireAccounts(generation)
 	manager.settings.Store(requestSettingsOf(generation.config))
@@ -145,6 +151,36 @@ func newRuntimeManager(
 		manager.initial = generation
 	}
 	return manager, nil
+}
+
+// apiKeySnapshot 保存同一时刻生效的本地 API 密钥与各密钥绑定的账户
+type apiKeySnapshot struct {
+	keys     string
+	accounts map[string][]string
+}
+
+// setAPIKey 深拷贝账户绑定映射后原子替换当前 API 密钥快照
+func (manager *runtimeManager) setAPIKey(value string, accounts map[string][]string) {
+	var cloned map[string][]string
+	if len(accounts) > 0 {
+		cloned = make(map[string][]string, len(accounts))
+		for key, ids := range accounts {
+			cloned[key] = append([]string{}, ids...)
+		}
+	}
+	manager.apiKey.Store(&apiKeySnapshot{keys: value, accounts: cloned})
+}
+
+func (manager *runtimeManager) currentAPIKeyState() (string, map[string][]string) {
+	if value := manager.apiKey.Load(); value != nil {
+		return value.keys, value.accounts
+	}
+	return manager.activeManagement.ProxyAPIKey, apiKeyAccounts(manager.activeManagement.ProxyAPIKey, manager.activeManagement.APIKeyAccounts)
+}
+
+func (manager *runtimeManager) currentAPIKey() string {
+	keys, _ := manager.currentAPIKeyState()
+	return keys
 }
 
 // buildRuntimeGeneration 从配置快照创建账户池、Worker 与协议运行时
@@ -252,10 +288,12 @@ func (manager *runtimeManager) startService(ctx context.Context) (api.AdminStatu
 		}
 	}
 	next.admin.ApplyAccountSelection(saved)
-	next.service.SetAPIKeyAccounts(apiKeyAccounts(saved.ProxyAPIKey, saved.APIKeyAccounts, manager.activeManagement))
+	accounts := apiKeyAccounts(saved.ProxyAPIKey, saved.APIKeyAccounts)
+	next.service.SetAPIKeyAccounts(accounts)
 	next.service.ApplyCapacity(saved.WarmWorkerLimit, saved.MaxActiveWorkers, saved.WarmStartupConcurrency, saved.PerAccountConcurrency)
-	mapping, _ := config.ParseModelMapping(saved.ModelMapping)
-	next.service.SetRequestPolicy(mapping, saved.MaxAccountSwitches)
+	next.service.ApplyHotConfig(saved)
+	next.service.ApplyChannelsAndHidden(saved)
+	manager.setAPIKey(saved.ProxyAPIKey, accounts)
 	manager.settings.Store(requestSettingsOf(saved))
 	manager.mu.Lock()
 	current = manager.current
@@ -722,12 +760,14 @@ func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value ap
 	if err != nil {
 		return updated, err
 	}
-	current.service.SetAPIKeyAccounts(apiKeyAccounts(updated.APIKey, updated.APIKeyAccounts, manager.activeManagement))
+	accounts := apiKeyAccounts(updated.APIKey, updated.APIKeyAccounts)
+	current.service.SetAPIKeyAccounts(accounts)
 	current.service.ApplyCapacity(
 		updated.WarmWorkerLimit, updated.MaxActiveWorkers, updated.WarmStartupConcurrency, updated.PerAccountConcurrency,
 	)
 	mapping, _ := config.ParseModelMapping(updated.ModelMapping)
 	current.service.SetRequestPolicy(mapping, updated.MaxAccountSwitches)
+	manager.setAPIKey(updated.APIKey, accounts)
 	manager.settings.Store(&requestSettings{
 		modes:              api.ResponseModes{NonstreamKeepalive: updated.NonstreamKeepalive, FakeStream: updated.FakeStream},
 		searchModelAliases: updated.SearchModelAliases,
@@ -737,6 +777,7 @@ func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value ap
 		replyTool:          updated.ReplyTool,
 		userMessageRewrite: updated.UserMessageRewrite,
 		thinkingGuard:      updated.ThinkingGuard,
+		sillyTavernKeys:    config.ScopedAPIKeys(updated.SillyTavernAPIKeys, updated.APIKey),
 	})
 	updated = manager.decorateRuntimeConfig(updated, current.config)
 	return updated, nil

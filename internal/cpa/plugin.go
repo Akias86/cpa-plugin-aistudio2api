@@ -29,6 +29,7 @@ type Plugin struct {
 	loginStateMu   sync.Mutex
 	loginSession   *loginSession
 	credentialMu   sync.Mutex
+	hostSessions   map[string][32]byte
 	hostAliases    map[string][]pluginapi.ModelAlias
 	serviceStopped atomic.Bool
 	shuttingDown   atomic.Bool
@@ -37,9 +38,10 @@ type Plugin struct {
 func NewPlugin(hostCall HostCallFunc) *Plugin {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Plugin{
-		ctx:      ctx,
-		cancel:   cancel,
-		hostCall: hostCall,
+		ctx:          ctx,
+		cancel:       cancel,
+		hostCall:     hostCall,
+		hostSessions: make(map[string][32]byte),
 	}
 }
 
@@ -243,7 +245,7 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Name:        "warm_workers",
 					Type:        pluginapi.ConfigFieldTypeInteger,
 					Default:     2,
-					Description: "常驻就绪的 WAA 预热工作线程数",
+					Description: "常驻就绪的 WAA 预热工作线程数（0 表示不预热，按需启动）",
 				},
 				{
 					Name:        "max_active_workers",
@@ -262,6 +264,13 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 					Type:        pluginapi.ConfigFieldTypeBoolean,
 					Default:     false,
 					Description: "是否启用高风控的 -build 写代码助手模型（Google 对频繁代码/命令操作的 Applet 易触发封禁限制，默认禁用）",
+				},
+				{
+					Name:        "build_chat_protocol",
+					Type:        pluginapi.ConfigFieldTypeEnum,
+					Default:     "auto",
+					EnumValues:  []string{"auto", "agency", "legacy"},
+					Description: "已启用的 -build 模型使用的上游协议（auto 自动选择 / agency 多轮工具调用 / legacy 旧版）",
 				},
 				{
 					Name:        "max_regenerations",
@@ -413,6 +422,9 @@ func (p *Plugin) handleShutdown() (any, error) {
 	if rt != nil {
 		_ = rt.Close()
 	}
+	p.credentialMu.Lock()
+	clear(p.hostSessions)
+	p.credentialMu.Unlock()
 	mozjs.ClearStencilCache()
 	return struct{}{}, nil
 }

@@ -24,7 +24,9 @@
 ---
 ## Key Features
 
-- **In-Process SpiderMonkey BotGuard WAA Engine**: Statically links the Firefox 158 SpiderMonkey C++ engine directly into the plugin shared library (`.dylib` / `.so` / `.dll`), executing Google BotGuard WAA bytecode and generating fresh proofs in milliseconds inside the CLIProxyAPI process—no Python, Node.js, Playwright, or headless browser required.
+Native 2.1.0 incorporates [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) via the [original plugin v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0), including shared engines, session renewal, reduced attachment memory usage, Nano Banana 3 and transcription support. Availability depends on each account's catalog and CPA's public routes. Internal Live WebSocket and transcription handlers do not automatically add endpoints to CPA.
+
+- **In-Process SpiderMonkey BotGuard WAA Engine**: Statically links the Firefox 159 SpiderMonkey C++ engine directly into the plugin shared library (`.dylib` / `.so` / `.dll`), executing Google BotGuard WAA bytecode and generating fresh proofs in milliseconds inside the CLIProxyAPI process—no Python, Node.js, Playwright, or headless browser required.
 - **Full Playground + Build Channel Support**:
   - **Playground Channel** (`MakerSuiteService/GenerateContent`): Supports `gemini-3.8-flash`, `gemini-4-argon`, `gemini-2.5-pro`, `gemini-2.5-flash`, Imagen, Veo, TTS, Decision, and thinking-level suffixes (`-minimal` / `-low` / `-medium` / `-high` / `-xhigh` / `-max`).
   - **Build Proxy Channel**: Supports the Build proxy channel and optional hidden-model discovery; high-risk `-build` code-assistant models are disabled by default unless `enable_assistant_models: true` is set.
@@ -44,7 +46,7 @@ flowchart LR
         Router["CPA-selected credential"] --> Runtime["AIStudio2API Runtime Manager"]
         Runtime --> Pool["Session cache & cooldowns"]
         Runtime --> SM["In-Process SpiderMonkey VM (BotGuard WAA)"]
-        UTLS["Firefox 158 uTLS / HTTP2 / HTTP3 Client"]
+        UTLS["Firefox 159 uTLS / HTTP2 / HTTP3 Client"]
     end
     UTLS -->|"MakerSuite RPC (GenerateContent / CodeAssistantOffline)"| Google["Google AI Studio Upstream"]
 ```
@@ -118,7 +120,7 @@ plugins:
 | `waa_backend` | `enum` | `"spidermonkey"` | BotGuard WAA runtime engine (in-process `"spidermonkey"` VM, no external browser needed) |
 | `data_dir` | `string` | `"~/.aistudio2api"` | Cache for sessions, cooldowns and models. Contains sensitive data; keep separate from the CPA auth directory |
 | `proxy` | `string` | `""` | Default upstream proxy. Per-credential `proxy_url` takes precedence; clearing it restores the default |
-| `warm_workers` | `int` | `2` | Number of pre-warmed WAA workers |
+| `warm_workers` | `int` | `2` | Number of pre-warmed WAA workers; set to `0` to start on demand |
 | `max_active_workers` | `int` | `5` | Maximum concurrent active WAA workers |
 | `per_account_concurrency` | `int` | `2` | Maximum concurrent generation requests per Google account |
 | `fake_stream` | `bool` | `false` | Collect full response upstream via non-streaming RPC before streaming events to the client |
@@ -128,6 +130,7 @@ plugins:
 | `first_event_hedge` | `string` | `"auto"` | First-event timeout backup request hedging policy (`auto` adapts to recent latency, or duration like `"6s"`, `off` to disable) |
 | `first_event_hedge_models` | `string` | `"gemini-4-argon"` | Target models for first-event hedging (comma-separated, `*` for all models) |
 | `enable_assistant_models` | `bool` | `false` | Enable high-risk `-build` code-assistant models (disabled by default to protect accounts; test accounts only) |
+| `build_chat_protocol` | `enum` | `"auto"` | Protocol for enabled `-build` models: `auto`, `agency` (multi-turn tools) or `legacy`. Does not enable these models or select an account. |
 | `allowed_mcp_hosts` | `string` | `""` | Administrator-controlled allowlist of trusted MCP server hosts/origins for host-side connections (comma-separated, e.g. `mcp.example.com,*.trusted.example.com`; empty disables host-side MCP connections by default; non-public IPs and unallowlisted redirects are always blocked) |
 | `allowed_webhook_hosts` | `string` | `""` | Administrator-controlled allowlist of trusted hosts/origins for background interaction webhook delivery (comma-separated; empty disables webhook delivery by default; non-public IPs and redirects are always blocked) |
 | `first_event_timeout` | `string` | `"off"` | Per-attempt timeout waiting for the first upstream event (`off` disables, or positive seconds like `"30"`; CPA decides whether to retry with another account) |

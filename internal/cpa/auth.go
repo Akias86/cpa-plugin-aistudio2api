@@ -3,6 +3,7 @@ package cpa
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -249,7 +250,12 @@ func (p *Plugin) applyCredential(ctx context.Context, rt *app.PluginRuntime, c *
 		}
 	}
 	wasEnabled := found && cfg.Enabled
-	if c.state != nil && (!found || authUser != cfg.AuthUser || !sameCoreAuthCookies(cached, *c.state)) {
+	// A settings-only edit can still carry the pre-renewal session until CPA persists auth.refresh.
+	var hostKey [sha256.Size]byte
+	if c.state != nil {
+		hostKey = sessionKey(*c.state)
+	}
+	if c.state != nil && (!found || authUser != cfg.AuthUser || !p.matchesSession(c.id, hostKey, cached)) {
 		acc, err := rt.Admin.ImportAccountState(ctx, api.AccountStateInput{
 			Label: c.id, Proxy: proxy, Note: note, Locale: locale, Timezone: timezone, AuthUser: authUser, StorageState: *c.state,
 		})
@@ -275,6 +281,9 @@ func (p *Plugin) applyCredential(ctx context.Context, rt *app.PluginRuntime, c *
 		if err != nil {
 			return err
 		}
+	}
+	if c.state != nil {
+		p.hostSessions[c.id] = hostKey
 	}
 	if !wasEnabled && boolOrDefault(p.Config().AutoStart, true) {
 		p.startRuntimeAsync(rt)
@@ -302,8 +311,16 @@ func (p *Plugin) handleAuthRefresh(raw []byte) (any, error) {
 	if !c.disabled() && cfg.Enabled && state != aistudio.AccountAuthRequired && state != aistudio.AccountRestricted {
 		_, _ = rt.RefreshAccountModels(p.pluginCtx(), c.id)
 	}
-	_, session, _, found := rt.Pool().CredentialSnapshot(c.id)
-	if found && !c.disabled() && cfg.Enabled && len(session.Cookies) != 0 && (c.state == nil || sameCoreAuthCookies(session, *c.state)) {
+	p.credentialMu.Lock()
+	defer p.credentialMu.Unlock()
+	cfg, session, _, found := rt.Pool().CredentialSnapshot(c.id)
+	if !found || (!c.disabled() && !cfg.Enabled) {
+		return nil, fmt.Errorf("AI Studio credential no longer active")
+	}
+	if !c.disabled() && len(session.Cookies) != 0 {
+		if c.state != nil && !p.matchesSession(c.id, sessionKey(*c.state), session) {
+			return nil, fmt.Errorf("AI Studio login changed during refresh")
+		}
 		c.state = &session
 	}
 	auth, err := c.authData(req.AuthID, req.Attributes)
@@ -313,17 +330,27 @@ func (p *Plugin) handleAuthRefresh(raw []byte) (any, error) {
 	return pluginapi.AuthRefreshResponse{Auth: auth, NextRefreshAfter: auth.NextRefreshAfter}, nil
 }
 
-func sameCoreAuthCookies(a, b aistudio.StorageState) bool {
-	const origin = "https://aistudio.google.com"
+// Called with credentialMu held. A missing signing cookie must never match another missing one.
+func (p *Plugin) matchesSession(id string, key [sha256.Size]byte, current aistudio.StorageState) bool {
+	return key != [sha256.Size]byte{} && (key == p.hostSessions[id] || key == sessionKey(current))
+}
+
+// Track only a digest, not a second copy of the host's signing cookies.
+func sessionKey(state aistudio.StorageState) [sha256.Size]byte {
+	var values []string
 	for _, name := range []string{"SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID", "__Secure-1PSID", "__Secure-3PSID", "SID"} {
-		va, oka := a.CookieValue(name, origin, time.Time{})
-		vb, okb := b.CookieValue(name, origin, time.Time{})
-		if oka != okb || va != vb {
-			return false
+		v, _ := state.CookieValue(name, "https://aistudio.google.com", time.Time{})
+		if name == "SAPISID" && v == "" {
+			return [sha256.Size]byte{}
 		}
+		values = append(values, v)
 	}
-	v, ok := a.CookieValue("SAPISID", origin, time.Time{})
-	return ok && v != ""
+	for _, name := range []string{"LSID", "__Host-1PLSID"} {
+		v, _ := state.CookieValue(name, "https://accounts.google.com/", time.Time{})
+		values = append(values, v)
+	}
+	data, _ := json.Marshal(values)
+	return sha256.Sum256(data)
 }
 
 func authFileName(id string) string {

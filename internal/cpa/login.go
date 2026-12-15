@@ -46,6 +46,9 @@ func (p *Plugin) login(ctx context.Context, host pluginapi.HostConfigSummary) (p
 		return pluginapi.AuthData{}, fmt.Errorf("login returned no AI Studio session")
 	}
 
+	p.credentialMu.Lock()
+	delete(p.hostSessions, strings.ToLower(acc.ID))
+	p.credentialMu.Unlock()
 	return loginAuthData(host.AuthDir, acc, state)
 }
 

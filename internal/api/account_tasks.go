@@ -13,7 +13,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// AccountTask 是在服务端运行的添加或重新登录账户任务，管理页关闭或刷新后继续运行，结束后保留到用户关闭
+// AccountTask 是服务端异步运行的账户任务（登录、重新登录、验证、刷新或导入），管理页关闭后继续运行，结束后保留到手动关闭
 type AccountTask struct {
 	ID        string            `json:"id"`
 	Kind      string            `json:"kind"`
@@ -23,7 +23,8 @@ type AccountTask struct {
 	StartedAt time.Time         `json:"started_at"`
 }
 
-// AccountTaskItem 是任务中的一个账户，Label 为邮箱，浏览器登录完成前为空；Step 是处理中的账户当前的步骤
+// AccountTaskItem 是任务中的单个账户条目
+// Label 为账户标识或邮箱，新建登录完成前为空；Step 为处理中的当前步骤（TaskStep*）
 type AccountTaskItem struct {
 	Label string `json:"label"`
 	State string `json:"state"`
@@ -46,30 +47,28 @@ type taskStepContextKey struct{}
 
 type taskLabelContextKey struct{}
 
-// taskLabelReportContextKey 是 context 中账户任务更新账户标签回调的键
 type taskLabelReportContextKey struct{}
 
-// TaskLabel 返回 ctx 所属账户任务正在处理的账户标签，ctx 不属于账户任务时为空串
+// TaskLabel 返回 ctx 所属账户任务当前处理的账户标签，未关联任务时返回空串
 func TaskLabel(ctx context.Context) string {
 	label, _ := ctx.Value(taskLabelContextKey{}).(string)
 	return label
 }
 
-// ReportTaskStep 把账户进入的步骤显示到它所在的账户任务，ctx 不属于账户任务时不做任何事
+// ReportTaskStep 更新 ctx 所属账户任务中当前账户的步骤
 func ReportTaskStep(ctx context.Context, step string) {
 	if report, ok := ctx.Value(taskStepContextKey{}).(func(string)); ok {
 		report(step)
 	}
 }
 
-// ReportTaskLabel 把已知的账户邮箱写入进行中的账户任务，ctx 不属于账户任务时不做任何事
+// ReportTaskLabel 更新 ctx 所属账户任务中当前账户的标签
 func ReportTaskLabel(ctx context.Context, label string) {
 	if report, ok := ctx.Value(taskLabelReportContextKey{}).(func(string)); ok {
 		report(label)
 	}
 }
 
-// chromeImportRequest 是从本机 Chrome 导入的账号与共用的账户环境
 type chromeImportRequest struct {
 	Accounts []struct {
 		ID    string `json:"id"`
@@ -80,7 +79,7 @@ type chromeImportRequest struct {
 	Timezone string `json:"timezone"`
 }
 
-// cookieImportItem 是 Cookie 导入中的一个账户：识别出的邮箱、Cookie 文本或浏览器调试地址与会话序号
+// cookieImportItem 表示单条 Cookie 导入项：Cookies 与 CDP 二选一，AuthUser 为浏览器多账号会话序号
 type cookieImportItem struct {
 	Email    string `json:"email"`
 	Cookies  string `json:"cookies"`
@@ -88,7 +87,7 @@ type cookieImportItem struct {
 	AuthUser int    `json:"auth_user"`
 }
 
-// cookieImportRequest 是一次导入的 Cookie 账户与共用的账户环境，语言与时区为空时按出口位置填写
+// cookieImportRequest 为批量 Cookie 导入请求，Locale 与 Timezone 为空时按出口位置补全
 type cookieImportRequest struct {
 	Items    []cookieImportItem `json:"items"`
 	Proxy    string             `json:"proxy"`
@@ -96,23 +95,22 @@ type cookieImportRequest struct {
 	Timezone string             `json:"timezone"`
 }
 
-// accountTasks 保存账户任务，任务列表变化时推送给管理事件流
+// accountTasks 管理进行中与待关闭的账户任务，并在变更时推送快照给管理事件流
+// mu 保护 tasks、各条目的 task 状态与 subscribers 集合
 type accountTasks struct {
 	mu          sync.Mutex
 	tasks       []*accountTaskEntry
 	subscribers map[chan []AccountTask]struct{}
 }
 
-// accountTaskEntry 是登记中的任务与它的取消函数
 type accountTaskEntry struct {
 	task   AccountTask
 	cancel context.CancelFunc
 }
 
-// accountTaskUpdate 在锁内修改任务进度并推送任务列表，任务已被关闭时不修改
+// accountTaskUpdate 在持锁状态下更新任务进度并广播快照，任务已移除后忽略更新
 type accountTaskUpdate func(func(*AccountTask))
 
-// clone 返回不与登记中的任务共用账户列表的副本
 func (task AccountTask) clone() AccountTask {
 	task.Items = slices.Clone(task.Items)
 	return task
@@ -150,7 +148,6 @@ func (tasks *accountTasks) start(r *http.Request, task AccountTask, run func(con
 	return task
 }
 
-// list 按开始顺序返回全部任务
 func (tasks *accountTasks) list() []AccountTask {
 	tasks.mu.Lock()
 	defer tasks.mu.Unlock()
@@ -171,7 +168,7 @@ func (tasks *accountTasks) remove(id string) bool {
 	return true
 }
 
-// subscribe 返回任务列表的变化，先送出当前列表，读取不及时时只保留最新列表
+// subscribe 订阅任务列表快照，先送出当前列表并在读取滞后时丢旧留新，ctx 结束时自动退订
 func (tasks *accountTasks) subscribe(ctx context.Context) <-chan []AccountTask {
 	updates := make(chan []AccountTask, 1)
 	tasks.mu.Lock()
@@ -189,7 +186,6 @@ func (tasks *accountTasks) subscribe(ctx context.Context) <-chan []AccountTask {
 	return updates
 }
 
-// snapshotLocked 返回任务列表的副本
 func (tasks *accountTasks) snapshotLocked() []AccountTask {
 	list := make([]AccountTask, len(tasks.tasks))
 	for index, entry := range tasks.tasks {
@@ -198,7 +194,7 @@ func (tasks *accountTasks) snapshotLocked() []AccountTask {
 	return list
 }
 
-// publishLocked 把最新任务列表放入每个订阅，替换尚未读取的旧列表
+// publishLocked 在持锁状态下向所有订阅者广播最新快照，覆盖未读旧值
 func (tasks *accountTasks) publishLocked() {
 	list := tasks.snapshotLocked()
 	for updates := range tasks.subscribers {
@@ -210,8 +206,8 @@ func (tasks *accountTasks) publishLocked() {
 	}
 }
 
-// runAccountTaskItems 同时处理任务中的各个账户，每个账户各自验证、保存并更新结果，单个账户失败或较慢时不影响其他账户，任务被取消后不再开始处理
-// run 收到的 ctx 带该账户的步骤回调
+// runAccountTaskItems 并发执行任务中的各账户条目并独立回写结果
+// 传给 run 的 ctx 注入当前条目的标签、标签更新回调与步骤回调；ctx 取消后跳过尚未开始的条目
 func runAccountTaskItems(ctx context.Context, update accountTaskUpdate, count int, run func(context.Context, int) (AdminAccount, error)) {
 	var group sync.WaitGroup
 	for index := range count {
@@ -248,17 +244,14 @@ func runAccountTaskItems(ctx context.Context, update accountTaskUpdate, count in
 	group.Wait()
 }
 
-// startAccountTask 登记并启动账户任务，返回 202 与任务
 func (s *server) startAccountTask(w http.ResponseWriter, r *http.Request, task AccountTask, run func(context.Context, accountTaskUpdate)) {
 	writeJSON(w, http.StatusAccepted, map[string]AccountTask{"task": s.accountTasks.start(r, task, run)})
 }
 
-// handleAccountTasks 返回账户任务
 func (s *server) handleAccountTasks(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string][]AccountTask{"tasks": s.accountTasks.list()})
 }
 
-// handleDeleteAccountTask 取消进行中的账户任务或关闭已结束的任务
 func (s *server) handleDeleteAccountTask(w http.ResponseWriter, r *http.Request) {
 	if !s.accountTasks.remove(r.PathValue("id")) {
 		writeAdminError(w, http.StatusNotFound, "task_not_found", "Account task not found")
@@ -290,7 +283,6 @@ func (s *server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleLoginAccount 在账户任务中打开浏览器重新登录账户
 func (s *server) handleLoginAccount(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		View string `json:"view"`
@@ -315,10 +307,8 @@ func (s *server) handleLoginAccount(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// refreshTaskConcurrency 是刷新任务同时刷新的账户数
 const refreshTaskConcurrency = 4
 
-// handleRefreshAccounts 在账户任务中按 refreshTaskConcurrency 的并发依次刷新所列账户，账户标签为账户 ID，任务被关闭后不再开始刷新
 func (s *server) handleRefreshAccounts(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		IDs []string `json:"ids"`
@@ -359,7 +349,6 @@ func (s *server) handleRefreshAccounts(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleImportChromeAccounts 在账户任务中同时导入选中的本机 Chrome 账号，各账号独立保存
 func (s *server) handleImportChromeAccounts(w http.ResponseWriter, r *http.Request) {
 	var input chromeImportRequest
 	if err := decodeJSON(r, &input); err != nil {
@@ -384,7 +373,6 @@ func (s *server) handleImportChromeAccounts(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-// handleImportCookieAccounts 在账户任务中同时导入 Cookie 文本或调试浏览器中的账户，各账号独立保存
 func (s *server) handleImportCookieAccounts(w http.ResponseWriter, r *http.Request) {
 	var input cookieImportRequest
 	if err := decodeJSON(r, &input); err != nil {
@@ -405,7 +393,6 @@ func (s *server) handleImportCookieAccounts(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-// importCookieAccount 读取调试浏览器的 Cookie 或解析 Cookie 文本，以识别会话时得到的邮箱为标签导入第 auth_user 个会话登录的账户
 func (s *server) importCookieAccount(ctx context.Context, item cookieImportItem, proxy string, locale string, timezone string) (AdminAccount, error) {
 	cookies := item.Cookies
 	if strings.TrimSpace(item.CDP) != "" {

@@ -22,7 +22,7 @@ permissions:
   contents: write
 
 env:
-  SPIDERMONKEY_TAG: v158.0.1-aistudio2api.2
+  SPIDERMONKEY_TAG: v159.0-aistudio2api.7
   LIBWEBP_TAG: v1.6.0-aistudio2api.1
   LLVM_MINGW_VER: "20261020"
   ZIG_VER: "0.16.0"
@@ -183,9 +183,11 @@ jobs:
           mbtext = js_mozbuild.read_text(encoding="utf-8")
           old_mb = 'if not CONFIG["JS_DISABLE_SHELL"]:\n    DIRS += [\n        "rust",\n        "shell",\n    ]'
           new_mb = 'DIRS += ["rust"]\nif not CONFIG["JS_DISABLE_SHELL"]:\n    DIRS += [\n        "shell",\n    ]'
-          assert old_mb in mbtext, "js/src/moz.build DIRS block not found"
-          js_mozbuild.write_text(mbtext.replace(old_mb, new_mb, 1), encoding="utf-8")
-          print("Patched init.configure, rust.configure, MozCpu-vixl.cpp, and js/src/moz.build for Windows ARM64")
+          if old_mb in mbtext:
+              js_mozbuild.write_text(mbtext.replace(old_mb, new_mb, 1), encoding="utf-8")
+          elif 'if CONFIG["JS_STANDALONE"]:' not in mbtext:
+              raise AssertionError("js/src/moz.build rust DIRS block not found")
+          print("Patched init.configure, rust.configure, MozCpu-vixl.cpp for Windows ARM64")
           PY
 
           OBJDIR="$RUNNER_TEMP/sm-obj"
@@ -412,9 +414,13 @@ jobs:
           mbtext = js_mozbuild.read_text(encoding="utf-8")
           old_mb = 'if not CONFIG["JS_DISABLE_SHELL"]:\n    DIRS += [\n        "rust",\n        "shell",\n    ]'
           new_mb = 'DIRS += ["rust"]\nif not CONFIG["JS_DISABLE_SHELL"]:\n    DIRS += [\n        "shell",\n    ]'
-          assert old_mb in mbtext, "js/src/moz.build DIRS block not found"
-          js_mozbuild.write_text(mbtext.replace(old_mb, new_mb, 1), encoding="utf-8")
-          print("Patched js/src/moz.build to build rust crate with --disable-js-shell")
+          if old_mb in mbtext:
+              js_mozbuild.write_text(mbtext.replace(old_mb, new_mb, 1), encoding="utf-8")
+              print("Patched js/src/moz.build to build rust crate with --disable-js-shell")
+          elif 'if CONFIG["JS_STANDALONE"]:' in mbtext:
+              print("js/src/moz.build already enables rust crate for JS_STANDALONE")
+          else:
+              raise AssertionError("js/src/moz.build rust DIRS block not found")
           PY
 
           OBJDIR="$RUNNER_TEMP/sm-obj"
@@ -702,9 +708,13 @@ jobs:
           mbtext = js_mozbuild.read_text(encoding="utf-8")
           old_mb = 'if not CONFIG["JS_DISABLE_SHELL"]:\n    DIRS += [\n        "rust",\n        "shell",\n    ]'
           new_mb = 'DIRS += ["rust"]\nif not CONFIG["JS_DISABLE_SHELL"]:\n    DIRS += [\n        "shell",\n    ]'
-          assert old_mb in mbtext, "js/src/moz.build DIRS block not found"
-          js_mozbuild.write_text(mbtext.replace(old_mb, new_mb, 1), encoding="utf-8")
-          print("Patched js/src/moz.build to build rust crate with --disable-js-shell")
+          if old_mb in mbtext:
+              js_mozbuild.write_text(mbtext.replace(old_mb, new_mb, 1), encoding="utf-8")
+              print("Patched js/src/moz.build to build rust crate with --disable-js-shell")
+          elif 'if CONFIG["JS_STANDALONE"]:' in mbtext:
+              print("js/src/moz.build already enables rust crate for JS_STANDALONE")
+          else:
+              raise AssertionError("js/src/moz.build rust DIRS block not found")
           PY
 
           OBJDIR="$RUNNER_TEMP/sm-obj"

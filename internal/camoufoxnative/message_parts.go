@@ -43,8 +43,10 @@ func contentText(content json.RawMessage) string {
 	values := make([]string, 0, len(parts))
 	for _, part := range parts {
 		var text string
-		if len(part) > 1 && json.Unmarshal(part[1], &text) == nil && text != "" {
-			values = append(values, text)
+		if len(part) > 1 && json.Unmarshal(part[1], &text) == nil {
+			if text = strings.ReplaceAll(text, "\x00", ""); text != "" {
+				values = append(values, text)
+			}
 		}
 	}
 	return strings.Join(values, " ")

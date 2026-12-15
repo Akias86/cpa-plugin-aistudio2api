@@ -131,17 +131,24 @@ func (admin *runtimeAdmin) Status(context.Context) (api.AdminStatus, error) {
 	return status, nil
 }
 
-// Accounts 返回各账户的状态，无法载入的账户目录列为不可用，原因写明出错的文件
-func (admin *runtimeAdmin) Accounts(context.Context) ([]api.AdminAccount, error) {
-	statuses := admin.pool.Status()
+// adminAccountsSnapshot 返回账户池脱敏状态与 store 中无法载入的账户目录
+func adminAccountsSnapshot(pool *aistudio.AccountPool, store *aistudio.AccountStore) []api.AdminAccount {
+	statuses := pool.AdminStatus()
 	accounts := make([]api.AdminAccount, 0, len(statuses))
 	for _, status := range statuses {
 		accounts = append(accounts, adminAccountDTO(status))
 	}
-	for _, failure := range admin.store.Failures() {
-		accounts = append(accounts, api.AdminAccount{ID: failure.ID, Label: failure.ID, State: string(aistudio.AccountUnavailable), Models: []string{}, Message: failure.Err.Error()})
+	if store != nil {
+		for _, failure := range store.Failures() {
+			accounts = append(accounts, api.AdminAccount{ID: failure.ID, Label: failure.ID, State: string(aistudio.AccountUnavailable), Models: []string{}, CallableModels: []string{}, Message: failure.Err.Error()})
+		}
 	}
-	return accounts, nil
+	return accounts
+}
+
+// Accounts 返回各账户的状态，无法载入的账户目录列为不可用，原因写明出错的文件
+func (admin *runtimeAdmin) Accounts(context.Context) ([]api.AdminAccount, error) {
+	return adminAccountsSnapshot(admin.pool, admin.store), nil
 }
 
 // AccountExits 并发查询各账户出口代理的公网 IP 与地理位置，每个代理一行，查询失败的代理带原因
@@ -291,14 +298,8 @@ func (admin *runtimeAdmin) DiscoverCookieAccounts(ctx context.Context, input api
 		admin.requests.log("auth", "ERROR", "识别 Cookie 中的账户失败", "error", err)
 		return nil, invalidAccount(err)
 	}
-	return cookieAccountEntries(api.CookieBrowser{DeviceBound: deviceBoundSession(state)}, accounts, admin.pool.Status()), nil
+	return cookieAccountEntries(api.CookieBrowser{DeviceBound: state.DeviceBoundSession()}, accounts, admin.pool.Status()), nil
 }
-
-// deviceBoundSession 表示 Cookie 带 __Secure-1PSIDRTS，会话绑定签发它的设备
-func deviceBoundSession(state aistudio.StorageState) bool {
-	return state.HasBoundCookie()
-}
-
 // cookieAccountEntries 以 template 为模板为每个会话账户生成一项，按账户池状态 statuses 标记已导入、需要重新登录与服务受限的账户，没有账户时只返回 template
 func cookieAccountEntries(template api.CookieBrowser, accounts []chromeauth.CookieAccount, statuses []aistudio.AccountStatus) []api.CookieBrowser {
 	if len(accounts) == 0 {
@@ -1154,6 +1155,7 @@ func adminAccountDTO(status aistudio.AccountStatus) api.AdminAccount {
 		VerificationRequired: status.VerificationRequired,
 		DeviceBoundSession:   status.DeviceBoundSession && !hasPairingRenewal(status.Directory),
 		MigratedModels:       status.MigratedModels,
+		CallableModels:       status.CallableModels,
 	}
 	if status.Transition != "" {
 		account.TransitionSince = &status.TransitionSince
@@ -1242,16 +1244,22 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		RoutingStrategy:        value.RoutingStrategy,
 		AccountOrder:           strings.TrimSpace(value.AccountOrder),
 		MaxAccountSwitches:     value.MaxAccountSwitches,
+		AccountSwitchInterval:  strings.ToLower(strings.TrimSpace(value.AccountSwitchInterval)),
+		MaxQuotaSwitches:       strings.ToLower(strings.TrimSpace(value.MaxQuotaSwitches)),
 		UpstreamChannels:       value.UpstreamChannels,
 		ModelMapping:           strings.TrimSpace(value.ModelMapping),
 		ModelChannels:          strings.TrimSpace(value.ModelChannels),
 		ModelAccounts:          strings.TrimSpace(value.ModelAccounts),
 		APIKeyAccounts:         strings.TrimSpace(value.APIKeyAccounts),
 		WAABackend:             value.WAABackend,
+		CamoufoxHeaded:         value.CamoufoxHeaded,
+		CamoufoxBrowserMode:    strings.ToLower(strings.TrimSpace(value.CamoufoxBrowserMode)),
 		MediaOutput:            strings.ToLower(strings.TrimSpace(value.MediaOutput)),
 		MediaBaseURL:           strings.TrimSpace(value.MediaBaseURL),
-		BuildChatModels:        value.BuildChatModels, HideModels: strings.TrimSpace(value.HideModels),
-		GenerateContentAccounts: strings.TrimSpace(value.GenerateContentAccounts), SillyTavernAPIKeys: strings.TrimSpace(value.SillyTavernAPIKeys),
+		BuildChatModels:        value.BuildChatModels, BuildChatProtocol: strings.ToLower(strings.TrimSpace(value.BuildChatProtocol)),
+		HideModels:             strings.TrimSpace(value.HideModels),
+		GenerateContentAccounts: strings.TrimSpace(value.GenerateContentAccounts), BuildChatAccounts: strings.TrimSpace(value.BuildChatAccounts),
+		SillyTavernAPIKeys:     strings.TrimSpace(value.SillyTavernAPIKeys),
 	}.KeepEnvironment(saved)
 	if err := cfg.Validate(); err != nil {
 		return api.RuntimeConfig{}, invalidConfigError(err)
@@ -1604,16 +1612,20 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		RoutingStrategy:        cfg.RoutingStrategy,
 		AccountOrder:           cfg.AccountOrder,
 		MaxAccountSwitches:     cfg.MaxAccountSwitches,
+		AccountSwitchInterval:  cfg.AccountSwitchInterval,
+		MaxQuotaSwitches:       cfg.MaxQuotaSwitches,
 		UpstreamChannels:       cfg.UpstreamChannels,
 		ModelMapping:           cfg.ModelMapping,
 		ModelChannels:          cfg.ModelChannels,
 		ModelAccounts:          cfg.ModelAccounts,
 		APIKeyAccounts:         cfg.APIKeyAccounts,
 		WAABackend:             cfg.WAABackend,
+		CamoufoxHeaded:         cfg.CamoufoxHeaded,
+		CamoufoxBrowserMode:    cfg.CamoufoxBrowserMode,
 		MediaOutput:            cfg.MediaOutput,
 		MediaBaseURL:           cfg.MediaBaseURL,
-		BuildChatModels:        cfg.BuildChatModels, HideModels: cfg.HideModels,
-		GenerateContentAccounts: cfg.GenerateContentAccounts, SillyTavernAPIKeys: cfg.SillyTavernAPIKeys,
+		BuildChatModels:        cfg.BuildChatModels, BuildChatProtocol: cfg.BuildChatProtocol, HideModels: cfg.HideModels,
+		GenerateContentAccounts: cfg.GenerateContentAccounts, BuildChatAccounts: cfg.BuildChatAccounts, SillyTavernAPIKeys: cfg.SillyTavernAPIKeys,
 		Environment:            append([]string{}, cfg.Environment...),
 		Invalid:                invalidConfigDTO(cfg.Invalid),
 	}

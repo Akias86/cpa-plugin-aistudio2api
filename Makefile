@@ -1,6 +1,6 @@
 GOOS ?= $(shell go env GOOS)
 GOARCH ?= $(shell go env GOARCH)
-SPIDERMONKEY_VERSION ?= v158.0.1-aistudio2api.2
+SPIDERMONKEY_VERSION ?= v159.0-aistudio2api.7
 SPIDERMONKEY_DIR := $(CURDIR)/spidermonkey
 LIBWEBP_VERSION ?= v1.6.0-aistudio2api.1
 LIBWEBP_DIR := $(CURDIR)/libwebp
@@ -66,7 +66,7 @@ test: spidermonkey
 		CGO_CPPFLAGS="-I$(SPIDERMONKEY_DIR)/include -I$(LIBWEBP_DIR)/include" \
 		CGO_LDFLAGS="-L$(SPIDERMONKEY_DIR)/lib -L$(LIBWEBP_DIR)/lib" && \
 	go vet ./... && \
-	go test ./internal/aistudio ./internal/api ./internal/app ./internal/config ./internal/cpa ./internal/imagecodec/... ./internal/proxydial ./internal/resample ./internal/waa
+	go test ./...
 
 install: build
 	cp -f $(OUT_FILE) "/Users/jianli/Library/Application Support/com.cpa.gui/cpa-core/plugins/darwin/arm64/aistudio2api.dylib"

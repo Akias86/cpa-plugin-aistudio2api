@@ -41,13 +41,13 @@ func TestCamouLocaleSanitizationAndContextInit(t *testing.T) {
 	}
 }
 
-func TestFirefox158ShapeAndRealmInit(t *testing.T) {
+func TestFirefox159ShapeAndRealmInit(t *testing.T) {
 	shape, err := firefoxShapeJSON()
 	if err != nil {
 		t.Fatalf("firefoxShapeJSON() error: %v", err)
 	}
-	if !strings.Contains(shape, "Firefox/158.0") {
-		t.Fatalf("expected Firefox/158.0 in firefoxShapeJSON")
+	if !strings.Contains(shape, "Firefox/159.0") {
+		t.Fatalf("expected Firefox/159.0 in firefoxShapeJSON")
 	}
 	rt, err := NewRuntime(context.Background(), Options{
 		Challenge: Challenge{
@@ -71,7 +71,7 @@ func TestFirefox158ShapeAndRealmInit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Proof() error: %v", err)
 	}
-	if !strings.Contains(token, "Firefox/158.0") {
+	if !strings.Contains(token, "Firefox/159.0") {
 		t.Fatalf("unexpected token: %q", token)
 	}
 }
