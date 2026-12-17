@@ -24,7 +24,7 @@
 ---
 ## 核心特性
 
-Native 2.1.0 基于 [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) 和 [原插件 v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0)，同步了多账号引擎共享、会话续签、附件内存优化、Nano Banana 3 和语音转录。实际可用的模型和 API 取决于账号目录和 CPA 暴露的接口。插件内置的 Live WebSocket 和转录处理器不会自动为宿主新增路由。
+Native 2.1.1 基于 [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) 和 [原插件 v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0)，同步了多账号引擎共享、会话续签、附件内存优化、Nano Banana 3 和语音转录。实际可用的模型和 API 取决于账号目录和 CPA 暴露的接口。插件内置的 Live WebSocket 和转录处理器不会自动为宿主新增路由。
 
 - **进程内 SpiderMonkey BotGuard WAA 引擎**：直接将 Firefox 159 SpiderMonkey C++ 引擎静态链接进动态库（`.dylib` / `.so` / `.dll`），在 CLIProxyAPI 进程内毫秒级完成 Google BotGuard WAA 字节码解释与签名生成，无需安装 Python、Node.js、Playwright 或无头浏览器。
 - **Playground + Build 通道完整支持**：
@@ -144,7 +144,7 @@ plugins:
 
 ## 登录和凭证管理
 
-1. 在 EasyCLIProxyAPI 的 **OAuth 登录** 中选择 **AIStudio2API → 开始登录**。在运行 CPA 的机器上自动弹出的独立 Chrome / Edge / Brave 窗口中完成登录。不要在另一个浏览器窗口中重复登录。
+1. 在 EasyCLIProxyAPI 的 **OAuth 登录** 中选择 **AIStudio2API → 开始登录**。在运行 CPA 的机器上自动弹出的独立 Chrome / Edge / Brave 窗口中完成登录。不需要再点「在浏览器中打开」。若旧版或其他客户端仍自动打开第二个窗口，将宿主的授权浏览器设为「不自动打开」。
 2. 宿主轮询成功后保存凭证。也可运行 `cli-proxy-api --aistudio2api-login`，由 CPA 保存登录结果。`--aistudio2api-status` 只显示本地缓存数量，不代表宿主可用账号数。
 3. 在 **凭证管理** 中修改代理、前缀、优先级、权重、备注、排除模型和启用状态。配额、冷却重置及日志使用宿主入口。宿主本身的管理鉴权仍然有效。
 

@@ -138,15 +138,11 @@ func TestPluginLifecycleAndCapabilities(t *testing.T) {
 	if rResp.Handled {
 		t.Fatal("must not route without a host provider")
 	}
-	for _, key := range []string{"management_api", "scheduler"} {
-		if !strings.Contains(string(regJSON), `"`+key+`":false`) {
-			t.Fatalf("%s still registered", key)
-		}
+	if !strings.Contains(string(regJSON), `"management_api":true`) || !strings.Contains(string(regJSON), `"scheduler":false`) {
+		t.Fatal("expected plugin resources without a scheduler")
 	}
-	for _, method := range []string{pluginabi.MethodManagementRegister, pluginabi.MethodManagementHandle, pluginabi.MethodSchedulerPick} {
-		if _, err := p.HandleMethod(method, nil); err == nil {
-			t.Fatalf("obsolete method still active: %s", method)
-		}
+	if _, err := p.HandleMethod(pluginabi.MethodSchedulerPick, nil); err == nil {
+		t.Fatal("scheduler must remain disabled")
 	}
 	// 5. quota.describe & quota.fetch
 	qDesc, err := p.HandleMethod(pluginabi.MethodQuotaDescribe, nil)

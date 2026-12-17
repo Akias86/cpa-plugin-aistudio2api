@@ -189,6 +189,13 @@ func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 	case pluginabi.MethodQuotaReset:
 		return p.handleQuotaReset(raw)
 
+	case pluginabi.MethodManagementRegister:
+		return pluginapi.ManagementRegistrationResponse{
+			Resources: []pluginapi.ResourceRoute{{Path: loginResourcePath}},
+		}, nil
+	case pluginabi.MethodManagementHandle:
+		return handleLoginResource(raw)
+
 	// CLI
 	case pluginabi.MethodCommandLineRegister:
 		return p.handleCLIRegister()
@@ -356,7 +363,7 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 			},
 			RequestLifecyclePlugin: false,
 			CommandLinePlugin:      true,
-			ManagementAPI:          false,
+			ManagementAPI:          true, // Only the static login instructions; no management routes.
 			QuotaProvider:          true,
 		},
 	}

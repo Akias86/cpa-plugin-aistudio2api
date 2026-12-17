@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -15,6 +17,33 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/pluginapi"
 	"github.com/google/uuid"
 )
+
+const loginResourcePath = "/v0/resource/plugins/" + PluginID + "/login"
+const loginInstructions = "请在插件自动启动的独立浏览器窗口中完成登录，然后返回宿主。"
+
+// EasyCLIProxyAPI skips its own browser launch for plugin resource URLs.
+func loginResourceURL(base string) string {
+	u, err := url.Parse(strings.TrimSpace(base))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "http://127.0.0.1:8317" + loginResourcePath
+	}
+	return u.Scheme + "://" + u.Host + loginResourcePath
+}
+
+func handleLoginResource(raw []byte) (any, error) {
+	var req pluginapi.ManagementRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, err
+	}
+	if req.Method != http.MethodGet || req.Path != loginResourcePath {
+		return pluginapi.ManagementResponse{StatusCode: http.StatusNotFound}, nil
+	}
+	return pluginapi.ManagementResponse{
+		StatusCode: http.StatusOK,
+		Headers:    http.Header{"Content-Type": {"text/plain; charset=utf-8"}},
+		Body:       []byte(loginInstructions),
+	}, nil
+}
 
 type loginSession struct {
 	state   string
@@ -109,8 +138,8 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 		s.result <- loginResult{auth: auth, err: err}
 	}()
 	return pluginapi.AuthLoginStartResponse{
-		Provider: ProviderID, URL: "https://aistudio.google.com/", State: s.state, ExpiresAt: s.expires,
-		Metadata: map[string]any{"instructions": "请在插件自动启动的独立浏览器窗口中完成登录，然后返回宿主。"},
+		Provider: ProviderID, URL: loginResourceURL(req.BaseURL), State: s.state, ExpiresAt: s.expires,
+		Metadata: map[string]any{"instructions": loginInstructions},
 	}, nil
 }
 
