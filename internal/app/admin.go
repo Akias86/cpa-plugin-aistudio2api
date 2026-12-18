@@ -1070,7 +1070,7 @@ func (admin *runtimeAdmin) syncAccountModelCatalog(ctx context.Context, account 
 		}
 		admin.pool.SetTransition(account.ID, aistudio.AccountSyncing, step)
 	})
-	models, err := admin.service.syncAccountModels(ctx, account.ID)
+	models, err := admin.service.syncAccountModels(ctx, account.ID, false)
 	if err != nil {
 		admin.service.publishModelAccess()
 		return

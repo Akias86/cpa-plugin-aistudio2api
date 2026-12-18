@@ -423,6 +423,8 @@ type AccountStatus struct {
 	MigratedModels []string `json:"-"`
 	// CallableModels 是账户按选号的同一判定可以调用的模型 ID，只有 AdminStatus 填写
 	CallableModels []string `json:"-"`
+	// ModelCooldowns 只列出可调用模型在所有支持通道上均被冷却时的最早恢复时间。
+	ModelCooldowns map[string]CooldownState `json:"-"`
 }
 
 // AccountTransition 是账户正在进行的后台操作
@@ -2368,7 +2370,7 @@ func (l *AccountLease) ReplaceCookies(cookies []StateCookie) error {
 		loadedFromDisk = true
 	}
 	now := time.Now()
-	if hasValidSigningCookies(state, now) && !hasValidSigningCookies(StorageState{Cookies: cookies}, now) {
+	if state.HasValidSigningCookies(now) && !(StorageState{Cookies: cookies}).HasValidSigningCookies(now) {
 		return nil
 	}
 	if !state.needsMarkDeviceBound() && onlyRotatingCookiesChanged(state.Cookies, cookies) {
@@ -2417,7 +2419,7 @@ func (p *AccountPool) MergeAccountCookies(accountID string, cookies []StateCooki
 		return err
 	}
 	now := time.Now()
-	if hasValidSigningCookies(state, now) && !hasValidSigningCookies(StorageState{Cookies: cookies}, now) {
+	if state.HasValidSigningCookies(now) && !(StorageState{Cookies: cookies}).HasValidSigningCookies(now) {
 		return nil
 	}
 	if !state.needsMarkDeviceBound() && onlyRotatingCookiesChanged(state.Cookies, cookies) {
@@ -3713,9 +3715,9 @@ func (p *AccountPool) status(filterID string, withCallable bool) []AccountStatus
 		targets = []*Account{account}
 	}
 	now := time.Now()
-	var callable map[string][]string
+	var callable map[string]callableCatalog
 	if withCallable {
-		callable = p.callableModelsLocked(targets)
+		callable = p.callableModelsLocked(targets, now)
 	}
 	statuses := make([]AccountStatus, 0, len(targets))
 	for _, account := range targets {
@@ -3786,7 +3788,8 @@ func (p *AccountPool) status(filterID string, withCallable bool) []AccountStatus
 			VerificationRequired: state == AccountRestricted && verificationRestriction(account.runtime.Restricted),
 			DeviceBoundSession:   account.StorageState.DeviceBoundSession(),
 			MigratedModels:       migrated,
-			CallableModels:       callable[account.ID],
+			CallableModels:       callable[account.ID].ids,
+			ModelCooldowns:       callable[account.ID].cooldowns,
 		}
 		if !account.AddedAt.IsZero() {
 			status.AddedAt = timePointer(account.AddedAt)
@@ -4704,14 +4707,10 @@ func (p *AccountPool) cachedBenefitTiers() map[string]BenefitTier {
 	return tiers
 }
 
-// hasValidSigningCookies 判断 storage state 在 now 时刻是否包含全部有效的 AI Studio 签名 Cookie
-func hasValidSigningCookies(state StorageState, now time.Time) bool {
-	for _, item := range signatureCookies {
-		if _, ok := state.CookieValue(item.name, aiStudioOrigin+"/", now); !ok {
-			return false
-		}
-	}
-	return true
+// HasValidSigningCookies 判断 storage state 在 now 时刻是否包含全部有效的 AI Studio 签名 Cookie
+func (state StorageState) HasValidSigningCookies(now time.Time) bool {
+	_, err := signatureValues(state, float64(now.UnixNano())/1e9)
+	return err == nil
 }
 
 func initialAccountState(accountConfig AccountConfig, state StorageState, runtimeState accountRuntimeState) AccountState {
@@ -4721,7 +4720,7 @@ func initialAccountState(accountConfig AccountConfig, state StorageState, runtim
 	if runtimeState.Restricted != "" {
 		return AccountRestricted
 	}
-	if !hasValidSigningCookies(state, time.Now()) {
+	if !state.HasValidSigningCookies(time.Now()) {
 		return AccountAuthRequired
 	}
 	return AccountReady

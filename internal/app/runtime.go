@@ -1270,8 +1270,8 @@ func (service *trackedService) ApplyCapacity(warmTarget int, maxActive int, star
 	}
 }
 
-func (service *trackedService) syncAccountModels(ctx context.Context, accountID string) ([]aistudio.Model, error) {
-	models, err := service.refreshAccountModelCatalog(ctx, accountID, false)
+func (service *trackedService) syncAccountModels(ctx context.Context, accountID string, reload bool) ([]aistudio.Model, error) {
+	models, err := service.refreshAccountModelCatalog(ctx, accountID, reload)
 	service.modelSyncMu.Lock()
 	service.applyCachedModelCatalog()
 	service.modelSyncMu.Unlock()

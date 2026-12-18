@@ -24,7 +24,7 @@
 ---
 ## 核心特性
 
-Native 2.1.1 基于 [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) 和 [原插件 v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0)，同步了多账号引擎共享、会话续签、附件内存优化、Nano Banana 3 和语音转录。实际可用的模型和 API 取决于账号目录和 CPA 暴露的接口。插件内置的 Live WebSocket 和转录处理器不会自动为宿主新增路由。
+Native 2.1.2 基于 [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) 和 [原插件 v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0)，同步了多账号引擎共享、会话续签、附件内存优化、Nano Banana 3 和语音转录。实际可用的模型和 API 取决于账号目录和 CPA 暴露的接口。插件内置的 Live WebSocket 和转录处理器不会自动为宿主新增路由。
 
 - **进程内 SpiderMonkey BotGuard WAA 引擎**：直接将 Firefox 159 SpiderMonkey C++ 引擎静态链接进动态库（`.dylib` / `.so` / `.dll`），在 CLIProxyAPI 进程内毫秒级完成 Google BotGuard WAA 字节码解释与签名生成，无需安装 Python、Node.js、Playwright 或无头浏览器。
 - **Playground + Build 通道完整支持**：
@@ -147,6 +147,16 @@ plugins:
 1. 在 EasyCLIProxyAPI 的 **OAuth 登录** 中选择 **AIStudio2API → 开始登录**。在运行 CPA 的机器上自动弹出的独立 Chrome / Edge / Brave 窗口中完成登录。不需要再点「在浏览器中打开」。若旧版或其他客户端仍自动打开第二个窗口，将宿主的授权浏览器设为「不自动打开」。
 2. 宿主轮询成功后保存凭证。也可运行 `cli-proxy-api --aistudio2api-login`，由 CPA 保存登录结果。`--aistudio2api-status` 只显示本地缓存数量，不代表宿主可用账号数。
 3. 在 **凭证管理** 中修改代理、前缀、优先级、权重、备注、排除模型和启用状态。配额、冷却重置及日志使用宿主入口。宿主本身的管理鉴权仍然有效。
+
+### 额度与登录状态
+
+在宿主中刷新额度时，插件会核对选中账号的签名 Cookie，并通过 AI Studio 页面和 `GetLoggingContext` 验证登录。检查不发起模型生成。已停用、已确认失效或受限的账号会直接报告相应状态。
+
+- 插件加载凭证时，会请求宿主立即复核已知失效或受限的账号。其他启用的凭证默认请求每 30 分钟刷新一次，实际执行时间由宿主调度。需要马上核实时，点击**刷新额度**。
+- **登录已失效**时，请在宿主的 OAuth 登录入口重新登录同一账号。如果列表仍显示旧错误，点击**刷新凭证**，成功后再刷新额度。**账号受限**或**需要验证**时，请先在 Google 官网处理。插件保留用户设置的启停开关。
+- CLIProxyAPI 8.1.27 在凭证刷新失败后，可能把账号受限、网络或代理错误也显示为 `token expired`。请查看**刷新额度**返回的具体原因。超时或请求过于频繁时可稍后重试。
+- 当前会话接口没有提供精确剩余额度。插件展示最近同步的套餐、模型目录和未冷却模型数，统计范围为宿主应用排除规则和别名前的插件目录。登录验证通过后，具体模型仍可能在调用时受限。
+- 冷却条显示本地调度限制和预计恢复时间。只有所有可用通道都在冷却，才会列出该模型。**重置冷却**只清除本地记录，无法恢复 Google 额度或修复失效的登录。
 
 ### 无桌面环境导入
 

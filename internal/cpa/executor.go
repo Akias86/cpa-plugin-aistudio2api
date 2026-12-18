@@ -47,7 +47,10 @@ func (p *Plugin) prepareExecutionContext(storage []byte, metadata map[string]any
 	if err != nil {
 		return nil, nil, err
 	}
-	if c.id == "" || c.disabled() {
+	if c.disabled() {
+		return nil, nil, disabledCredentialError()
+	}
+	if c.id == "" {
 		return nil, nil, pluginabi.NewError("invalid_auth", "CPA must select an enabled AI Studio credential", http.StatusUnauthorized)
 	}
 	rt, err := p.Runtime()
@@ -55,6 +58,11 @@ func (p *Plugin) prepareExecutionContext(storage []byte, metadata map[string]any
 		return nil, nil, err
 	}
 	ctx := p.pluginCtx()
+	if c.expired() {
+		if err := p.checkSelectedCredential(rt.Pool(), c); err != nil {
+			return nil, nil, err
+		}
+	}
 	cfg, _, state, ok := rt.Pool().CredentialSnapshot(c.id)
 	// An in-flight request can carry older settings than the last auth.parse.
 	// Only bootstrap a missing account here; never re-enable or roll back a cached one.
@@ -64,8 +72,12 @@ func (p *Plugin) prepareExecutionContext(storage []byte, metadata map[string]any
 		}
 		cfg, _, state, ok = rt.Pool().CredentialSnapshot(c.id)
 	}
-	if !ok || !cfg.Enabled || state == aistudio.AccountAuthRequired || state == aistudio.AccountRestricted {
+	if !ok {
 		return nil, nil, pluginabi.NewError("invalid_auth", "Selected AI Studio credential is unavailable or requires login", http.StatusUnauthorized)
+	}
+	verification := state == aistudio.AccountRestricted && rt.Pool().VerificationRequired(c.id)
+	if err := credentialHealthError(cfg.Enabled, state, verification, nil); err != nil {
+		return nil, nil, err
 	}
 	if err := rt.EnsureRunning(ctx); err != nil {
 		return nil, nil, pluginabi.NewError("service_unavailable", "AIStudio2API runtime failed to start: "+err.Error(), http.StatusServiceUnavailable)

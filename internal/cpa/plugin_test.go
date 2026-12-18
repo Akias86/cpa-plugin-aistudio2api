@@ -1,6 +1,7 @@
 package cpa_test
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -892,6 +893,9 @@ func TestAuthRequiredParseSkipsStaleCookiesAndRecoversOnNewCookies(t *testing.T)
 	if !parsed.Handled || parsed.Auth.Disabled {
 		t.Fatalf("expected handled enabled auth on initial parse, got %+v", parsed)
 	}
+	if !parsed.Auth.NextRefreshAfter.After(time.Now()) || parsed.Auth.Attributes["refresh_interval"] != "30m0s" {
+		t.Fatal("enabled cookie credential is missing its scheduled health check")
+	}
 
 	if err := rt.Pool().MarkAuthRequired("user@example.com", "expired"); err != nil {
 		t.Fatal(err)
@@ -908,15 +912,16 @@ func TestAuthRequiredParseSkipsStaleCookiesAndRecoversOnNewCookies(t *testing.T)
 	if state() != aistudio.AccountAuthRequired || res.(pluginapi.AuthParseResponse).Auth.Disabled {
 		t.Fatal("stale session lost its state or disabled host credential")
 	}
+	if res.(pluginapi.AuthParseResponse).Auth.NextRefreshAfter.After(time.Now()) {
+		t.Fatal("known authentication failure postponed until next periodic check")
+	}
 	refreshReq, _ := json.Marshal(pluginapi.AuthRefreshRequest{
 		AuthID:     "aistudio2api-user@example.com.json",
 		Attributes: map[string]string{"account_id": "user@example.com"},
 	})
-	refreshRes, err := p.HandleMethod(pluginabi.MethodAuthRefresh, refreshReq)
-	if err != nil {
-		t.Fatalf("auth.refresh failed: %v", err)
-	}
-	if refreshed := refreshRes.(pluginapi.AuthRefreshResponse); refreshed.Auth.Disabled || state() != aistudio.AccountAuthRequired {
+	_, err = p.HandleMethod(pluginabi.MethodAuthRefresh, refreshReq)
+	requireCredentialError(t, err, "auth_required", http.StatusUnauthorized)
+	if cfg, _, _, _ := rt.Pool().CredentialSnapshot("user@example.com"); !cfg.Enabled || state() != aistudio.AccountAuthRequired {
 		t.Fatal("refresh changed user preference or health")
 	}
 
@@ -1008,7 +1013,12 @@ func TestHostEditsKeepRenewedSession(t *testing.T) {
 	if cfg.Note != "edited" || state.Cookies[0].Value != "renewed" {
 		t.Fatal("editing a host field rolled back the renewed session")
 	}
+	rt.Pool().SetSessionCheck(func(context.Context, *aistudio.Account) error { return nil })
 	refresh, _ := json.Marshal(pluginapi.AuthRefreshRequest{AuthID: auth.ID, StorageJSON: auth.StorageJSON})
+	quota, _ := json.Marshal(pluginapi.QuotaFetchRequest{AuthID: auth.ID, StorageJSON: auth.StorageJSON})
+	if _, err := p.HandleMethod(pluginabi.MethodQuotaFetch, quota); err != nil {
+		t.Fatalf("host cookie renewal broke quota lookup: %v", err)
+	}
 	result, err := p.HandleMethod(pluginabi.MethodAuthRefresh, refresh)
 	if err != nil {
 		t.Fatal(err)

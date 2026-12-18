@@ -24,7 +24,7 @@
 ---
 ## Key Features
 
-Native 2.1.1 incorporates [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) via the [original plugin v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0), including shared engines, session renewal, reduced attachment memory usage, Nano Banana 3 and transcription support. Availability depends on each account's catalog and CPA's public routes. Internal Live WebSocket and transcription handlers do not automatically add endpoints to CPA.
+Native 2.1.2 incorporates [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) via the [original plugin v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0), including shared engines, session renewal, reduced attachment memory usage, Nano Banana 3 and transcription support. Availability depends on each account's catalog and CPA's public routes. Internal Live WebSocket and transcription handlers do not automatically add endpoints to CPA.
 
 - **In-Process SpiderMonkey BotGuard WAA Engine**: Statically links the Firefox 159 SpiderMonkey C++ engine directly into the plugin shared library (`.dylib` / `.so` / `.dll`), executing Google BotGuard WAA bytecode and generating fresh proofs in milliseconds inside the CLIProxyAPI process—no Python, Node.js, Playwright, or headless browser required.
 - **Full Playground + Build Channel Support**:
@@ -147,6 +147,16 @@ plugins:
 1. In EasyCLIProxyAPI, choose **OAuth Login → AIStudio2API → Start Login**. Complete sign-in in the isolated Chrome / Edge / Brave window opened automatically on the machine running CPA. Do not click **Open in browser** again. If an older version or another client opens a second window, select **Do Not Open Automatically** in the host’s OAuth browser settings.
 2. CPA polls and saves the result. Alternatively run `cli-proxy-api --aistudio2api-login` to let CPA save a browser login. `--aistudio2api-status` reports the number of local cached sessions, not active CPA credentials.
 3. Edit the proxy, prefix, priority, weight, note, excluded models and enabled state in **Credentials**. Use the host's quota, cooldown reset and log views. Host management authentication still applies.
+
+### Quota and sign-in status
+
+Refreshing quota checks the selected account's signing cookies and verifies the login through the AI Studio page and `GetLoggingContext`. This check makes no generation requests. The plugin reports disabled accounts and known expired or restricted sessions immediately.
+
+- When credentials load, the plugin asks the host to recheck known expired or restricted accounts immediately. It requests a 30-minute refresh interval by default for other enabled credentials. The host controls the actual schedule. Use **Refresh quota** for an immediate check.
+- For an **expired session**, sign in again to the same account through the host's OAuth login. If the list still shows an old error, use **Refresh credentials** and then **Refresh quota**. For restrictions or verification requirements, follow Google's instructions. The plugin preserves the account's enabled setting.
+- CLIProxyAPI 8.1.27 can display `token expired` after a credential refresh fails because of an account restriction, network issue or proxy error. Check **Refresh quota** for the specific reason. Retry later for timeouts or rate limits.
+- The current session interface provides no exact remaining balance. The view shows the last synced tier, catalog size and number of supported models outside cooldown, before the host applies exclusions and aliases. A verified login can still encounter limits on individual requests.
+- Cooldown bars show local scheduling restrictions and estimated recovery times. A model appears only when all supported channels are cooling down. **Reset cooldown** only clears local records. It cannot restore Google quota or renew an expired login.
 
 ### Headless import
 

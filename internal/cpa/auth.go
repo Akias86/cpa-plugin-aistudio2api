@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/app"
+	"github.com/Mag1cFall/AIStudio2API/internal/pluginabi"
 	"github.com/Mag1cFall/AIStudio2API/internal/pluginapi"
 )
 
@@ -21,6 +23,8 @@ type rpcIdentifierResponse struct {
 	Identifiers         []string `json:"identifiers,omitempty"`
 	CredentialProviders []string `json:"credential_providers,omitempty"`
 }
+
+const credentialRefreshInterval = 30 * time.Minute
 
 func isAIStudioProvider(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
@@ -54,6 +58,10 @@ func (c credential) text(key string) string {
 func (c credential) disabled() bool {
 	disabled, _ := c.fields["disabled"].(bool)
 	return disabled
+}
+
+func (c credential) expired() bool {
+	return c.state != nil && !c.state.HasValidSigningCookies(time.Now())
 }
 
 func credentialFields(raw []byte, metadata map[string]any, attributes map[string]string) (credential, error) {
@@ -128,7 +136,13 @@ func decodeCredential(raw []byte, metadata map[string]any, attributes map[string
 	default:
 		return c, nil
 	}
-	if err != nil || len(state.Cookies) == 0 || state.Validate() != nil {
+	if errors.Is(err, aistudio.ErrLoginCookieMissing) || (err == nil && len(state.Cookies) == 0) {
+		if c.disabled() {
+			return c, nil
+		}
+		return c, loginRequiredError()
+	}
+	if err != nil || state.Validate() != nil {
 		return credential{}, fmt.Errorf("invalid AI Studio storage_state or cookies")
 	}
 	extension, exists, err := state.AuthExtension()
@@ -172,6 +186,12 @@ func (c credential) authData(fileName string, attrs map[string]string) (pluginap
 	attributes := make(map[string]string, len(attrs)+2)
 	maps.Copy(attributes, attrs)
 	attributes["account_id"], attributes["provider"] = c.id, ProviderID
+	// Cookie credentials have no OAuth expiry. CPA needs an interval in addition
+	// to NextRefreshAfter to schedule subsequent checks. Keep it out of storage.
+	if !c.disabled() && attributes["refresh_interval"] == "" && attributes["refreshInterval"] == "" &&
+		attributes["refresh_interval_seconds"] == "" && attributes["refreshIntervalSeconds"] == "" {
+		attributes["refresh_interval"] = credentialRefreshInterval.String()
+	}
 	if tier := c.text("tier"); tier != "" {
 		attributes["tier"] = tier
 	}
@@ -183,7 +203,7 @@ func (c credential) authData(fileName string, attrs map[string]string) (pluginap
 		ID: fileName, FileName: fileName, Provider: ProviderID, Label: label,
 		Disabled: c.disabled(), ProxyURL: c.text("proxy_url"), Prefix: strings.Trim(c.text("prefix"), "/"),
 		StorageJSON: raw, Metadata: meta, Attributes: attributes,
-		NextRefreshAfter: time.Now().Add(30 * time.Minute),
+		NextRefreshAfter: time.Now().Add(credentialRefreshInterval),
 	}, nil
 }
 
@@ -207,7 +227,9 @@ func (p *Plugin) handleAuthParse(raw []byte) (any, error) {
 		return pluginapi.AuthParseResponse{}, nil
 	}
 	c, err := decodeCredential(req.RawJSON, nil, nil)
-	if err != nil {
+	authErr, _ := errors.AsType[*pluginabi.Error](err)
+	missingCookies := authErr != nil && authErr.Code == "auth_required"
+	if err != nil && !missingCookies {
 		return nil, err
 	}
 	if c.id == "" && strings.Contains(name, "@") {
@@ -217,12 +239,25 @@ func (p *Plugin) handleAuthParse(raw []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := p.applyCredential(p.pluginCtx(), rt, &c); err != nil {
-		return nil, err
+	// Keep an expired file visible for re-login even on a clean installation.
+	// ImportAccountState rejects it, and it must not replace another login.
+	expired := !c.disabled() && (missingCookies || c.expired() && p.checkSelectedCredential(rt.Pool(), c) != nil)
+	if !expired {
+		if err := p.applyCredential(p.pluginCtx(), rt, &c); err != nil {
+			return nil, err
+		}
 	}
 	auth, err := c.authData(req.FileName, nil)
 	if err != nil {
 		return nil, err
+	}
+	// CPA initially marks all enabled auth files active. Let it pick up a known
+	// failure immediately without persisting a user-disabled flag.
+	if !auth.Disabled {
+		_, _, state, _ := rt.Pool().CredentialSnapshot(c.id)
+		if expired || state == aistudio.AccountAuthRequired || state == aistudio.AccountRestricted {
+			auth.NextRefreshAfter = time.Now()
+		}
 	}
 	return pluginapi.AuthParseResponse{Handled: true, Auth: auth}, nil
 }
@@ -255,7 +290,8 @@ func (p *Plugin) applyCredential(ctx context.Context, rt *app.PluginRuntime, c *
 	if c.state != nil {
 		hostKey = sessionKey(*c.state)
 	}
-	if c.state != nil && (!found || authUser != cfg.AuthUser || !p.matchesSession(c.id, hostKey, cached)) {
+	if c.state != nil && (!found || authUser != cfg.AuthUser || !p.matchesSession(c.id, hostKey, cached) ||
+		(!cached.HasValidSigningCookies(time.Now()) && !c.expired() && hostKey == sessionKey(cached))) {
 		acc, err := rt.Admin.ImportAccountState(ctx, api.AccountStateInput{
 			Label: c.id, Proxy: proxy, Note: note, Locale: locale, Timezone: timezone, AuthUser: authUser, StorageState: *c.state,
 		})
@@ -300,32 +336,46 @@ func (p *Plugin) handleAuthRefresh(raw []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.disabled() {
+		return c.refreshResponse(req)
+	}
 	rt, err := p.Runtime()
 	if err != nil {
 		return nil, err
 	}
-	cfg, _, state, found := rt.Pool().CredentialSnapshot(c.id)
+	pool := rt.Pool()
+	if err := p.checkSelectedCredential(pool, c); err != nil {
+		return nil, err
+	}
+	if p.serviceStopped.Load() {
+		return nil, checkFailedError("AI Studio 插件已停止")
+	}
+	ctx, cancel := context.WithTimeout(p.pluginCtx(), 30*time.Second)
+	defer cancel()
+	checkErr := rt.RefreshCredential(ctx, c.id)
+	p.credentialMu.Lock()
+	defer p.credentialMu.Unlock()
+	cfg, session, state, found := pool.CredentialSnapshot(c.id)
 	if !found {
 		return nil, aistudio.ErrAccountNotFound
 	}
-	if !c.disabled() && cfg.Enabled && state != aistudio.AccountAuthRequired && state != aistudio.AccountRestricted {
-		_, _ = rt.RefreshAccountModels(p.pluginCtx(), c.id)
+	if err := credentialHealthError(cfg.Enabled, state, pool.VerificationRequired(c.id), checkErr); err != nil {
+		return nil, err
 	}
-	p.credentialMu.Lock()
-	defer p.credentialMu.Unlock()
-	cfg, session, _, found := rt.Pool().CredentialSnapshot(c.id)
-	if !found || (!c.disabled() && !cfg.Enabled) {
-		return nil, fmt.Errorf("AI Studio credential no longer active")
+	if c.state != nil && !p.matchesSession(c.id, sessionKey(*c.state), session) {
+		return nil, checkFailedError("刷新期间 AI Studio 登录已更换，请重试")
 	}
-	if !c.disabled() && len(session.Cookies) != 0 {
-		if c.state != nil && !p.matchesSession(c.id, sessionKey(*c.state), session) {
-			return nil, fmt.Errorf("AI Studio login changed during refresh")
-		}
-		c.state = &session
+	if !session.HasValidSigningCookies(time.Now()) {
+		return nil, loginRequiredError()
 	}
+	c.state = &session
+	return c.refreshResponse(req)
+}
+
+func (c credential) refreshResponse(req pluginapi.AuthRefreshRequest) (pluginapi.AuthRefreshResponse, error) {
 	auth, err := c.authData(req.AuthID, req.Attributes)
 	if err != nil {
-		return nil, err
+		return pluginapi.AuthRefreshResponse{}, err
 	}
 	return pluginapi.AuthRefreshResponse{Auth: auth, NextRefreshAfter: auth.NextRefreshAfter}, nil
 }

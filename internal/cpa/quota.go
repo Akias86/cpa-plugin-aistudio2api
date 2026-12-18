@@ -1,12 +1,13 @@
 package cpa
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
 	"strings"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/pluginabi"
 	"github.com/Mag1cFall/AIStudio2API/internal/pluginapi"
 )
 
@@ -31,103 +32,124 @@ func (p *Plugin) handleQuotaFetch(raw []byte) (any, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	rt, err := p.Runtime()
-	if err != nil {
-		return nil, err
+	if p.hostCredentialDisabled(req) {
+		return nil, disabledCredentialError()
 	}
-
 	c, err := decodeCredential(req.StorageJSON, req.Metadata, req.Attributes)
 	if err != nil {
 		return nil, err
 	}
-	accID := c.id
-	statuses := rt.Pool().Status()
-	var matched *aistudio.AccountStatus
-	for i := range statuses {
-		if accID != "" && strings.EqualFold(statuses[i].ID, accID) {
-			matched = &statuses[i]
-			break
-		}
-	}
-	if matched == nil {
+	if c.id == "" {
 		return nil, aistudio.ErrAccountNotFound
 	}
-
-	tierName := "FREE"
-	remaining := 1.0
-	resetTime := ""
-	desc := "全部模型就绪可用"
-	now := time.Now()
-	if matched.BenefitTier != "" {
-		tierName = string(matched.BenefitTier)
+	if c.disabled() {
+		return nil, disabledCredentialError()
 	}
-	totalModels := len(matched.Models)
+	if p.serviceStopped.Load() {
+		return nil, checkFailedError("AI Studio 插件已停止")
+	}
+	rt, err := p.Runtime()
+	if err != nil {
+		return nil, err
+	}
+	pool := rt.Pool()
+	if err := p.checkSelectedCredential(pool, c); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(p.pluginCtx(), sessionCheckTimeout)
+	defer cancel()
+	checkErr := pool.CheckAccountSession(ctx, c.id)
+	status, found := pool.AdminAccountStatus(c.id)
+	if !found {
+		return nil, aistudio.ErrAccountNotFound
+	}
+	if err := credentialHealthError(status.Enabled, status.State, status.VerificationRequired, checkErr); err != nil {
+		return nil, err
+	}
+	return p.quotaResponse(status, time.Now()), nil
+}
 
-	activeCooldowns := make(map[string]aistudio.CooldownState)
-	var earliestReset time.Time
-	var primaryReason string
-	for scope, cd := range matched.Cooldowns {
-		if !cd.Until.IsZero() && now.After(cd.Until) {
-			_ = rt.Admin.ClearCooldown(p.pluginCtx(), matched.ID, scope)
+// The host's in-memory switch can change before its auth file is re-parsed.
+func (p *Plugin) hostCredentialDisabled(req pluginapi.QuotaFetchRequest) bool {
+	if req.AuthIndex == "" {
+		return false
+	}
+	raw, err := p.callHost(pluginabi.MethodHostAuthGetRuntime, pluginapi.HostAuthGetRequest{AuthIndex: req.AuthIndex})
+	var resp pluginapi.HostAuthGetRuntimeResponse
+	if err != nil || json.Unmarshal(raw, &resp) != nil || resp.Auth.AuthIndex != req.AuthIndex {
+		return false
+	}
+	return resp.Auth.Disabled || strings.EqualFold(resp.Auth.Status, "disabled")
+}
+
+// The Studio catalog has no remaining-balance field. Report counts separately
+// and emit a zero-availability bucket only for a known, active cooldown.
+func (p *Plugin) quotaResponse(status aistudio.AccountStatus, now time.Time) pluginapi.QuotaFetchResponse {
+	tier := status.BenefitTier
+	plan := "Google AI Studio"
+	if tier == "" || strings.EqualFold(tier, "unknown") {
+		tier = "Unknown"
+	} else {
+		plan += " · " + tier
+	}
+	hidden := p.hiddenModelSet()
+	allowAssistant := p.assistantModelsEnabled()
+	catalog := make(map[string]bool, len(status.Models))
+	addVisible := func(id string) bool {
+		id = strings.TrimPrefix(strings.TrimSpace(id), "models/")
+		if id == "" || hidden[strings.ToLower(id)] || (!allowAssistant && aistudio.IsAssistantModelID(id)) || catalog[id] {
+			return false
+		}
+		catalog[id] = true
+		return true
+	}
+	available := 0
+	var buckets []pluginapi.QuotaBucket
+	addCooldown := func(scope string, cd aistudio.CooldownState) {
+		buckets = append(buckets, pluginapi.QuotaBucket{
+			Window: scope, Description: scope + " · 冷却中", RemainingFraction: 0,
+			ResetTime: cd.Until.UTC().Format(time.RFC3339),
+		})
+	}
+	global := status.Cooldowns["*"]
+	if global.Active(now) {
+		addCooldown("全部模型", global)
+	}
+	for _, id := range status.CallableModels {
+		// Build can supply models that aren't in the Playground catalog.
+		if !addVisible(id) {
 			continue
 		}
-		activeCooldowns[scope] = cd
-		if earliestReset.IsZero() || (!cd.Until.IsZero() && cd.Until.Before(earliestReset)) {
-			earliestReset = cd.Until
-			primaryReason = cd.Reason
+		cd := status.ModelCooldowns[id]
+		if cd.Active(now) && cd.Until.After(global.Until) {
+			addCooldown(id, cd)
+		} else if !global.Active(now) {
+			available++
 		}
 	}
-
-	if c.disabled() || matched.State == aistudio.AccountAuthRequired || matched.State == aistudio.AccountRestricted || !matched.Enabled {
-		remaining = 0.0
-		desc = "账户需要重新登录、服务受限或已停用"
-		if matched.Message != "" {
-			desc = matched.Message
-		}
-	} else if len(activeCooldowns) > 0 {
-		if !earliestReset.IsZero() {
-			resetTime = earliestReset.Format(time.RFC3339)
-		}
-		if primaryReason != "" {
-			desc = primaryReason
-		}
-		if _, isGlobal := activeCooldowns["*"]; isGlobal || matched.State == aistudio.AccountCooldown || (totalModels > 0 && len(activeCooldowns) >= totalModels) {
-			remaining = 0.0
-		} else if totalModels > 0 {
-			available := totalModels - len(activeCooldowns)
-			if available < 0 {
-				available = 0
-			}
-			remaining = float64(available) / float64(totalModels)
-			desc = fmt.Sprintf("%d/%d 模型可用 | %s", available, totalModels, primaryReason)
-		}
-	} else {
-		remaining = 1.0
-		desc = "全部模型就绪可用"
+	for _, id := range status.Models {
+		addVisible(id)
 	}
-	return pluginapi.QuotaFetchResponse{
-		Subscription: &pluginapi.QuotaSubscription{
-			Plan:     "Google AI Studio",
-			TierName: tierName,
-			TierID:   strings.ToLower(tierName),
-		},
+	label := "登录已验证 · 目录模型"
+	switch {
+	case status.CatalogError != "" || status.Message != "":
+		label = "目录刷新失败 · 缓存模型"
+	case len(catalog) == 0:
+		label = "登录已验证 · 目录为空"
+	case status.State == aistudio.AccountBusy:
+		label = "账号忙碌 · 目录模型"
+	}
+	resp := pluginapi.QuotaFetchResponse{
+		Subscription: &pluginapi.QuotaSubscription{Plan: plan, TierName: tier, TierID: strings.ToLower(tier)},
 		Summary: []pluginapi.QuotaMetric{
-			{Key: "models", Label: "Catalog Models", Value: float64(totalModels), Format: "number"},
+			{Key: "models", Label: label, Value: float64(len(catalog)), Format: "number"},
+			{Key: "available_models", Label: "支持且未冷却的模型", Value: float64(available), Format: "number"},
 		},
-		Groups: []pluginapi.QuotaGroup{
-			{
-				DisplayName: "AI Studio Quota",
-				Buckets: []pluginapi.QuotaBucket{
-					{
-						Window:            "current",
-						RemainingFraction: remaining,
-						ResetTime:         resetTime,
-						Description:       desc,
-					},
-				},
-			},
-		},
-	}, nil
+	}
+	if len(buckets) > 0 {
+		resp.Groups = []pluginapi.QuotaGroup{{DisplayName: "本地调度冷却", Buckets: buckets}}
+	}
+	return resp
 }
 
 func (p *Plugin) handleQuotaReset(raw []byte) (any, error) {

@@ -304,15 +304,21 @@ func (rt *PluginRuntime) Store() *aistudio.AccountStore {
 	return nil
 }
 
-// RefreshAccountModels refreshes or loads the live model catalog for a single account.
-func (rt *PluginRuntime) RefreshAccountModels(ctx context.Context, accountID string) ([]aistudio.Model, error) {
+// RefreshCredential revalidates the session without starting a stopped service.
+// Running workers must reload their page to exercise cookie renewal and avoid
+// treating an old, cached model catalog as proof of a valid session.
+func (rt *PluginRuntime) RefreshCredential(ctx context.Context, accountID string) error {
 	rt.Manager.mu.RLock()
 	ts, _ := rt.Manager.current.service.(*trackedService)
 	rt.Manager.mu.RUnlock()
 	if ts == nil {
-		return nil, aistudio.ErrNoEligibleAccount
+		return aistudio.ErrNoEligibleAccount
 	}
-	return ts.syncAccountModels(ctx, accountID)
+	if !ts.Running() {
+		return ts.pool.CheckAccountSession(ctx, accountID)
+	}
+	_, err := ts.syncAccountModels(ctx, accountID, true)
+	return err
 }
 
 // CachedModels returns the currently cached models across accounts.

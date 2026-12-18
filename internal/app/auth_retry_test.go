@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,8 +10,44 @@ import (
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
+
+type expiredCatalog struct {
+	modelCatalogService
+}
+
+func (c expiredCatalog) RefreshAccountModels(ctx context.Context, id string, reload bool) ([]aistudio.Model, error) {
+	if id == "user@example.com" && reload {
+		return nil, camoufoxnative.ErrAuthenticationRequired
+	}
+	return c.CachedModels(), nil
+}
+
+func (expiredCatalog) CachedModels() []aistudio.Model {
+	return []aistudio.Model{{ID: "cached-model", Methods: []string{"generateContent"}}}
+}
+
+func TestAuthRefreshRunningServiceDoesNotTrustCachedModels(t *testing.T) {
+	cfg := config.Default()
+	cfg.AuthStates, cfg.AutoStart, cfg.Proxy = t.TempDir(), false, "http://127.0.0.1:1"
+	cfg.WAABackend = config.WAABackendSpiderMonkey
+	rt, err := NewPluginRuntime(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	service := rt.Manager.current.service.(*trackedService)
+	previous := service.catalog
+	service.catalog = expiredCatalog{previous}
+	defer func() { service.catalog = previous }()
+	defer service.state.Store(service.state.Load())
+	service.state.Store(serviceRunning)
+	if err := rt.RefreshCredential(t.Context(), "user@example.com"); !errors.Is(err, camoufoxnative.ErrAuthenticationRequired) {
+		t.Fatalf("cached catalog masked expired login: %v", err)
+	}
+}
 
 type browserLoginResult struct{ aistudio.IsolatedLoginResult }
 

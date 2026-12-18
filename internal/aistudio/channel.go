@@ -723,9 +723,14 @@ func preferredSelectionMethod(current string, methods []string) string {
 	return current
 }
 
-// callableModelsLocked 返回 targets 中各账户按选号规则可调用的模型 ID（已排序），调用方持有 p.mu
-// 忽略账户启用、状态与冷却；与选号共用模型绑定、通道规则及已启用的 Build 目录
-func (p *AccountPool) callableModelsLocked(targets []*Account) map[string][]string {
+type callableCatalog struct {
+	ids       []string
+	cooldowns map[string]CooldownState
+}
+
+// callableModelsLocked 按选号规则返回可调用模型和有效冷却，调用方持有 p.mu。
+// 模型列表本身忽略账户启用、状态与冷却，与选号共用模型绑定、通道规则及已启用的 Build 目录。
+func (p *AccountPool) callableModelsLocked(targets []*Account, now time.Time) map[string]callableCatalog {
 	buildEnabled := p.channelEnabledLocked(ChannelBuild)
 	methodHint := 0
 	if len(p.accounts) > 0 {
@@ -758,12 +763,27 @@ func (p *AccountPool) callableModelsLocked(targets []*Account) map[string][]stri
 		routes[id] = resolved
 		return resolved
 	}
-	callable := make(map[string][]string, len(targets))
+	callable := make(map[string]callableCatalog, len(targets))
 	for _, account := range targets {
-		ids := make([]string, 0, len(account.Models))
+		catalog := callableCatalog{ids: make([]string, 0, len(account.Models))}
 		var added map[string]struct{}
 		if buildEnabled && len(account.buildModels) > 0 {
 			added = make(map[string]struct{}, len(account.Models)+len(account.buildModels))
+		}
+		add := func(selection AccountSelection) {
+			id := selection.ModelID
+			catalog.ids = append(catalog.ids, id)
+			if added != nil {
+				added[id] = struct{}{}
+			}
+			if len(account.runtime.Cooldowns) > 0 {
+				if cd, cooling := p.accountChannelCooldownLocked(account, selection, now); cooling {
+					if catalog.cooldowns == nil {
+						catalog.cooldowns = make(map[string]CooldownState)
+					}
+					catalog.cooldowns[id] = cd
+				}
+			}
 		}
 		for index := range account.Models {
 			model := &account.Models[index]
@@ -773,10 +793,7 @@ func (p *AccountPool) callableModelsLocked(targets []*Account) map[string][]stri
 			resolved := routeFor(model.ID)
 			resolved.selection.accountModel = model
 			if p.accountSupportsChannelsLocked(account, resolved.channels, resolved.selection) {
-				ids = append(ids, model.ID)
-				if added != nil {
-					added[model.ID] = struct{}{}
-				}
+				add(resolved.selection)
 			}
 		}
 		if added != nil {
@@ -790,13 +807,12 @@ func (p *AccountPool) callableModelsLocked(targets []*Account) map[string][]stri
 				}
 				resolved := routeFor(model.ID)
 				if slices.Contains(resolved.channels, ChannelBuild) && p.channelSupportsLocked(account, ChannelBuild, resolved.selection) {
-					ids = append(ids, model.ID)
-					added[model.ID] = struct{}{}
+					add(resolved.selection)
 				}
 			}
 		}
-		slices.Sort(ids)
-		callable[account.ID] = ids
+		slices.Sort(catalog.ids)
+		callable[account.ID] = catalog
 	}
 	return callable
 }

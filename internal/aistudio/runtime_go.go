@@ -1145,15 +1145,48 @@ func pageRuntime(options camoufoxnative.Options, client *http.Client, session *s
 	return runtime, fingerprint, nil
 }
 
-// CheckSession 打开账户的 AI Studio 新对话页校验登录态
-// 跳登录页返回 ErrAuthenticationRequired，跳拒绝页返回对应 AccessDenial
+// CheckSession 以新对话页和需要登录的 GetLoggingContext 核对会话，不启动生成或修改页面存储。
 func CheckSession(ctx context.Context, options camoufoxnative.Options) error {
 	runtime, _, err := newGoPageRuntime(options)
 	if err != nil {
 		return err
 	}
-	_, _, err = runtime.loadPage(ctx)
+	defer runtime.client.CloseIdleConnections()
+	return runtime.checkSession(ctx)
+}
+
+func (runtime *goWAARuntime) checkSession(ctx context.Context) error {
+	apiKey, _, err := runtime.loadPage(ctx)
+	if err != nil {
+		return err
+	}
+	visitID, err := newVisitID()
+	if err != nil {
+		return err
+	}
+	// A successful HTML response alone is insufficient. Do not reuse an earlier
+	// page's cached result or write the probe's result into a running worker.
+	runtime.storage = &pageStorage{items: make(map[string]string)}
+	extension, _, err := runtime.loggingContextHeader(ctx, apiKey, visitID)
+	if DefinitiveAuthenticationFailure(err) {
+		return camoufoxnative.ErrAuthenticationRequired
+	}
+	if err == nil && extension == "" {
+		return errors.New("AI Studio 返回空的登录上下文")
+	}
 	return err
+}
+
+// Both page navigation and a session RPC can redirect to a Google login or
+// denial page. Do not pass the redirect's query string into credential errors.
+func sessionRedirectError(location *url.URL) error {
+	if denial := camoufoxnative.PageDenial(location); denial != nil {
+		return denial
+	}
+	if strings.EqualFold(location.Hostname(), "accounts.google.com") {
+		return camoufoxnative.ErrAuthenticationRequired
+	}
+	return nil
 }
 
 // loadPage 以浏览器导航形状请求官网页面（最多跟随 5 次 3xx 跳转），返回页面 API Key 与解析后的文档结构
@@ -1184,14 +1217,17 @@ func (runtime *goWAARuntime) loadPage(ctx context.Context) (string, pageDocument
 			if err != nil {
 				return "", pageDocument{}, fmt.Errorf("AI Studio 页面跳转无效: %w", err)
 			}
-			if denial := camoufoxnative.PageDenial(location); denial != nil {
-				return "", pageDocument{}, denial
-			}
-			if location.Hostname() == "accounts.google.com" {
-				return "", pageDocument{}, fmt.Errorf("%w url=%s", camoufoxnative.ErrAuthenticationRequired, location.String())
+			if err := sessionRedirectError(location); err != nil {
+				return "", pageDocument{}, err
 			}
 			target = location.String()
 			continue
+		}
+		if response.StatusCode == http.StatusUnauthorized {
+			return "", pageDocument{}, camoufoxnative.ErrAuthenticationRequired
+		}
+		if response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusTooManyRequests {
+			return "", pageDocument{}, DecodeRPCError("Page", response.StatusCode, body)
 		}
 		if response.StatusCode != http.StatusOK {
 			return "", pageDocument{}, fmt.Errorf("AI Studio 页面返回 HTTP %d", response.StatusCode)
@@ -1297,6 +1333,13 @@ func (runtime *goWAARuntime) loggingContextHeader(ctx context.Context, apiKey st
 		return "", nil, err
 	}
 	if response.StatusCode != http.StatusOK {
+		if response.StatusCode >= 300 && response.StatusCode < 400 {
+			if location, err := response.Location(); err == nil {
+				if denial := sessionRedirectError(location); denial != nil {
+					return "", nil, denial
+				}
+			}
+		}
 		return "", nil, DecodeRPCError("GetLoggingContext", response.StatusCode, body)
 	}
 	encoded, err := encodeJSPBFields(body)
