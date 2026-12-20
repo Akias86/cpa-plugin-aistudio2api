@@ -19,16 +19,16 @@
 > Starting in `v1.2.4` / `v1.2.5` (synced with upstream [`Mag1cFall/AIStudio2API`](https://github.com/Mag1cFall/AIStudio2API) and [#11](https://github.com/jianli9158/cpa-plugin-aistudio2api/issues/11)), all `-build` code-assistant (Applet) models are **disabled by default (`enable_assistant_models: false`)**:
 > 1. **How `-build` Applet Models Worked**: Under the hood, `-build` models invoked `CreateApplet` / `SaveApplet` to repeatedly create `"Untitled"` AI Studio Applets in the account's Google Drive and injected prompt overrides to hijack the Applet's internal file-editing tools for general function calling.
 > 2. **Google AI Studio Applet Ban Wave**: Google recently tightened automated abuse and malware scanning on AI Studio Applets. When `-build` models were used with coding agents (such as Claude Code, Codex, or Cline), agent system prompts, shell commands, and code payloads uploaded into Applets frequently tripped Google's safety filters—resulting in permanent AI Studio account suspensions (`servicerestricted`).
-> 3. **Recommended Usage**: Use standard **Playground channel models** without the `-build` suffix (e.g., `gemini-3.8-flash`, `gemini-4-argon`, `gemini-3.1-pro-preview`). If you specifically need `-build` models on disposable test accounts, explicitly set `enable_assistant_models: true` in plugin config.
+> 3. **Recommended Usage**: Use standard **Playground channel models** without the `-build` suffix (e.g., `gemini-helium`, `gemini-4-hydrogen`, `gemini-3.8-flash`). If you specifically need `-build` models on disposable test accounts, explicitly set `enable_assistant_models: true` in plugin config.
 
 ---
 ## Key Features
 
-Native 2.1.2 incorporates [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) via the [original plugin v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0), including shared engines, session renewal, reduced attachment memory usage, Nano Banana 3 and transcription support. Availability depends on each account's catalog and CPA's public routes. Internal Live WebSocket and transcription handlers do not automatically add endpoints to CPA.
+Native 2.1.3 incorporates [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) via the [original plugin v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0), including shared engines, session renewal, reduced attachment memory usage, Nano Banana 3 and transcription support. Availability depends on each account's catalog and CPA's public routes. Internal Live WebSocket and transcription handlers do not automatically add endpoints to CPA.
 
 - **In-Process SpiderMonkey BotGuard WAA Engine**: Statically links the Firefox 159 SpiderMonkey C++ engine directly into the plugin shared library (`.dylib` / `.so` / `.dll`), executing Google BotGuard WAA bytecode and generating fresh proofs in milliseconds inside the CLIProxyAPI process—no Python, Node.js, Playwright, or headless browser required.
 - **Full Playground + Build Channel Support**:
-  - **Playground Channel** (`MakerSuiteService/GenerateContent`): Supports `gemini-3.8-flash`, `gemini-4-argon`, `gemini-2.5-pro`, `gemini-2.5-flash`, Imagen, Veo, TTS, Decision, and thinking-level suffixes (`-minimal` / `-low` / `-medium` / `-high` / `-xhigh` / `-max`).
+  - **Playground channel** (`MakerSuiteService/GenerateContent`) supports models in the account catalog, including `gemini-helium`, `gemini-4-hydrogen` and `gemini-3.8-flash`. Available reasoning levels vary by model.
   - **Build Proxy Channel**: Supports the Build proxy channel and optional hidden-model discovery; high-risk `-build` code-assistant models are disabled by default unless `enable_assistant_models: true` is set.
 - **Native 4-Protocol Input/Output**: Accepts and streams `chat-completions` (OpenAI Chat), `responses` (OpenAI Responses), `anthropic` (Claude Messages), and `gemini` (Google Gemini Native) formats.
 - **Native management**: Sign in, edit credentials, toggle accounts, inspect quotas and reset cooldowns in EasyCLIProxyAPI / CLIProxyAPI. No separate dashboard or management key prompt.
@@ -125,6 +125,7 @@ plugins:
 | `per_account_concurrency` | `int` | `2` | Maximum concurrent generation requests per Google account |
 | `fake_stream` | `bool` | `false` | Collect full response upstream via non-streaming RPC before streaming events to the client |
 | `max_regenerations` | `int` | `3` | Maximum same-turn regenerations on abnormal finish (`MALFORMED_RESPONSE` / `MALFORMED_FUNCTION_CALL`), stream interruption, or trailing 5xx before any visible output (`0` disables retries) |
+| `search_model_aliases` | `bool` | `true` | Add a `-search` alias for chat models that support Google Search, such as `gemini-helium-search` |
 | `discover_hidden_models` | `bool` | `false` | Probe and include unreleased hidden models from the AI Studio frontend bundle |
 | `upstream_channels` | `[]string` | `["playground"]` | Enabled upstream channels (defaults to `["playground"]`; set to `["playground", "build"]` to also enable Build proxy channel) |
 | `first_event_hedge` | `string` | `"auto"` | First-event timeout backup request hedging policy (`auto` adapts to recent latency, or duration like `"6s"`, `off` to disable) |
@@ -147,6 +148,12 @@ plugins:
 1. In EasyCLIProxyAPI, choose **OAuth Login → AIStudio2API → Start Login**. Complete sign-in in the isolated Chrome / Edge / Brave window opened automatically on the machine running CPA. Do not click **Open in browser** again. If an older version or another client opens a second window, select **Do Not Open Automatically** in the host’s OAuth browser settings.
 2. CPA polls and saves the result. Alternatively run `cli-proxy-api --aistudio2api-login` to let CPA save a browser login. `--aistudio2api-status` reports the number of local cached sessions, not active CPA credentials.
 3. Edit the proxy, prefix, priority, weight, note, excluded models and enabled state in **Credentials**. Use the host's quota, cooldown reset and log views. Host management authentication still applies.
+
+### When a new model is missing
+
+CPA registers models when it loads credentials. After sign-in, import or account activation, the plugin waits up to 10 seconds for that account’s catalog to sync. If the wait times out, discovery uses the available cache while syncing continues. The built-in list is a fallback when no catalog is available.
+
+Restart the CPA core once and check `/v1/models` for the new ID, such as `gemini-helium`. If it is still missing, check the catalog sync logs, `hide_models`, credential exclusions, prefixes and aliases. **Refresh quota** only checks the session. You can leave the account cache and hidden-model discovery settings untouched.
 
 ### Quota and sign-in status
 
@@ -190,12 +197,13 @@ curl http://127.0.0.1:8317/v1/chat/completions \
     "stream": true
   }'
 
-# Extra-high thinking level model (gemini-4-argon-xhigh)
+# Extra-high thinking level model (Gemini Helium, xhigh)
 curl http://127.0.0.1:8317/v1/chat/completions \
   -H "Authorization: Bearer YOUR_CPA_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gemini-4-argon-xhigh",
+    "model": "gemini-helium",
+    "reasoning_effort": "xhigh",
     "messages": [{"role": "user", "content": "Hello!"}],
     "stream": true
   }'

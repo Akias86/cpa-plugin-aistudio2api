@@ -5587,14 +5587,28 @@ func timePointer(value time.Time) *time.Time {
 	return &copy
 }
 
-// AccountModels snapshots the catalog while background discovery can replace it.
-func (p *AccountPool) AccountModels(id string) []Model {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if acc := p.byID[id]; acc != nil && acc.Config.Enabled {
-		return cloneModels(acc.Models)
+// WaitAccountModels joins the catalog sync started by login, import or enable.
+// A caller deadline only ends the wait, leaving the sync and last catalog intact.
+func (p *AccountPool) WaitAccountModels(ctx context.Context, id string) (models []Model, enabled bool) {
+	for {
+		p.mu.Lock()
+		acc := p.byID[id]
+		if acc == nil || !acc.Config.Enabled {
+			p.mu.Unlock()
+			return nil, false
+		}
+		if acc.transition.operation != AccountSyncing || ctx.Err() != nil {
+			models = cloneModels(acc.Models)
+			p.mu.Unlock()
+			return models, true
+		}
+		changed := p.changed
+		p.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+		}
 	}
-	return nil
 }
 
 // CredentialSnapshot reads the host-facing account fields together under the pool lock.

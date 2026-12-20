@@ -60,7 +60,7 @@ func ModelsWithSearchAliases(models []Model) []Model {
 	}
 	for _, model := range models {
 		result = append(result, model)
-		if !searchAliasEligible(model) {
+		if !SearchAliasEligible(model) {
 			continue
 		}
 		aliasID := model.ID + searchModelAliasSuffix
@@ -76,7 +76,8 @@ func ModelsWithSearchAliases(models []Model) []Model {
 	return result
 }
 
-func searchAliasEligible(model Model) bool {
+// SearchAliasEligible reports whether the runtime can expose a Google Search variant.
+func SearchAliasEligible(model Model) bool {
 	return !strings.HasSuffix(model.ID, searchModelAliasSuffix) &&
 		model.Capabilities["chat_model"] &&
 		model.Capabilities["google_search"] &&

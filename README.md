@@ -19,16 +19,16 @@
 > 自 `v1.2.4` 起（同步上游 [`Mag1cFall/AIStudio2API`](https://github.com/Mag1cFall/AIStudio2API) 与 [#11](https://github.com/jianli9158/cpa-plugin-aistudio2api/issues/11)），插件默认关闭全部 `-build` 后缀代码助手（Applet）模型（`enable_assistant_models: false`），原因如下：
 > 1. **底层机制风险**：`-build` 代码助手模型在底层需要通过 `CreateApplet` / `SaveApplet` 在账号的 Google Drive 中频繁创建名为 `Untitled` 的 AI Studio Applet 应用，并通过提示词强行覆盖 Applet 内置的文件修改工具以模拟外部 Function Calling。
 > 2. **触发 Google 集中风控封禁**：近期 Google 针对 AI Studio Applet 加强了自动化安全审查。当在 Claude Code、Codex、Cline 等 Agent 工具中使用 `-build` 模型时，Agent 的系统提示词、终端命令或敏感代码会被作为 Applet 源码/快照上传，极易触发 Google 的恶意软件与滥用检测，导致 Google 账号被永久限制访问 AI Studio（跳转 `servicerestricted`，显示“您对该产品的使用权限已被暂停”）。
-> 3. **安全使用建议**：日常请直接使用无 `-build` 后缀的 **Playground 通道模型**（如 `gemini-3.8-flash`、`gemini-4-argon`、`gemini-3.1-pro-preview` 等）。如确需在**测试账号**中使用 `-build` 通道，可在插件配置中显式开启 `enable_assistant_models: true`。
+> 3. **安全使用建议**：日常请直接使用无 `-build` 后缀的 **Playground 通道模型**（如 `gemini-helium`、`gemini-4-hydrogen`、`gemini-3.8-flash` 等）。如确需在**测试账号**中使用 `-build` 通道，可在插件配置中显式开启 `enable_assistant_models: true`。
 
 ---
 ## 核心特性
 
-Native 2.1.2 基于 [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) 和 [原插件 v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0)，同步了多账号引擎共享、会话续签、附件内存优化、Nano Banana 3 和语音转录。实际可用的模型和 API 取决于账号目录和 CPA 暴露的接口。插件内置的 Live WebSocket 和转录处理器不会自动为宿主新增路由。
+Native 2.1.3 基于 [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) 和 [原插件 v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0)，同步了多账号引擎共享、会话续签、附件内存优化、Nano Banana 3 和语音转录。实际可用的模型和 API 取决于账号目录和 CPA 暴露的接口。插件内置的 Live WebSocket 和转录处理器不会自动为宿主新增路由。
 
 - **进程内 SpiderMonkey BotGuard WAA 引擎**：直接将 Firefox 159 SpiderMonkey C++ 引擎静态链接进动态库（`.dylib` / `.so` / `.dll`），在 CLIProxyAPI 进程内毫秒级完成 Google BotGuard WAA 字节码解释与签名生成，无需安装 Python、Node.js、Playwright 或无头浏览器。
 - **Playground + Build 通道完整支持**：
-  - **Playground 通道**（`MakerSuiteService/GenerateContent`）：支持 `gemini-3.8-flash`、`gemini-4-argon`、`gemini-2.5-pro`、`gemini-2.5-flash`、Imagen、Veo、TTS、Decision 等全部模型及思考等级后缀（`-minimal` / `-low` / `-medium` / `-high` / `-xhigh` / `-max`）。
+  - **Playground 通道**（`MakerSuiteService/GenerateContent`）可使用账号目录中的 `gemini-helium`、`gemini-4-hydrogen`、`gemini-3.8-flash` 等模型。思考等级以模型实际支持的档位为准。
   - **Build 代理通道**：支持 Build 代理通道与隐藏模型发现；高风控 `-build` 代码助手模型默认受保护禁用，需设置 `enable_assistant_models: true` 才会开放目录与路由。
 - **四协议原生输入输出**：同时支持 `chat-completions`（OpenAI Chat）、`responses`（OpenAI Responses）、`anthropic`（Claude Messages）与 `gemini`（Google Gemini Native）请求/流式响应。
 - **宿主原生管理**：在 EasyCLIProxyAPI / CLIProxyAPI 登录、编辑凭证、启停账号、查看额度及重置冷却。无需打开独立网页或向插件提供 CPA 管理密钥。
@@ -125,6 +125,7 @@ plugins:
 | `per_account_concurrency` | `int` | `2` | 单 Google 账号最大并发生成请求数 |
 | `fake_stream` | `bool` | `false` | 伪流式开关：开启后向上游使用非流式完整收集响应后再向客户端流式下发事件 |
 | `max_regenerations` | `int` | `3` | 单轮在无可见输出前发生异常结束（如 `MALFORMED_RESPONSE` / `MALFORMED_FUNCTION_CALL`）、流中断或流尾 5xx 时同轮重新生成的最大次数（`0` 表示禁用重试） |
+| `search_model_aliases` | `bool` | `true` | 为支持 Google 搜索的对话模型添加 `-search` 别名，例如 `gemini-helium-search` |
 | `discover_hidden_models` | `bool` | `false` | 是否从官网前端脚本探测并加入账户未公开的隐藏模型 |
 | `upstream_channels` | `[]string` | `["playground"]` | 启用的上游通道（默认 `["playground"]`，如需开启 Build 代理通道可设为 `["playground", "build"]`） |
 | `first_event_hedge` | `string` | `"auto"` | 首包超时并发备用请求策略（`auto` 按近期首包耗时自适应，或填写秒数如 `"6s"`，`off` 关闭） |
@@ -147,6 +148,12 @@ plugins:
 1. 在 EasyCLIProxyAPI 的 **OAuth 登录** 中选择 **AIStudio2API → 开始登录**。在运行 CPA 的机器上自动弹出的独立 Chrome / Edge / Brave 窗口中完成登录。不需要再点「在浏览器中打开」。若旧版或其他客户端仍自动打开第二个窗口，将宿主的授权浏览器设为「不自动打开」。
 2. 宿主轮询成功后保存凭证。也可运行 `cli-proxy-api --aistudio2api-login`，由 CPA 保存登录结果。`--aistudio2api-status` 只显示本地缓存数量，不代表宿主可用账号数。
 3. 在 **凭证管理** 中修改代理、前缀、优先级、权重、备注、排除模型和启用状态。配额、冷却重置及日志使用宿主入口。宿主本身的管理鉴权仍然有效。
+
+### 新模型没有出现在列表中
+
+CPA 在加载凭证时注册模型。登录、导入或启用账号后，插件最多等待该账号的目录同步 10 秒。超时后先使用已有目录，后台同步继续进行。没有可用目录时才使用内置列表。
+
+如果 AI Studio 已经上线新模型，请重启一次 CPA 核心，然后查看 `/v1/models`，例如搜索 `gemini-helium`。如果仍然缺失，请检查目录同步日志、`hide_models`、凭证的模型排除规则、前缀和别名。**刷新额度**只检查登录状态。无需删除账号缓存或开启隐藏模型探测。
 
 ### 额度与登录状态
 
@@ -190,12 +197,13 @@ curl http://127.0.0.1:8317/v1/chat/completions \
     "stream": true
   }'
 
-# 调用高思考等级模型 (gemini-4-argon-xhigh)
+# 调用高思考等级模型 (Gemini Helium, xhigh)
 curl http://127.0.0.1:8317/v1/chat/completions \
   -H "Authorization: Bearer YOUR_CPA_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gemini-4-argon-xhigh",
+    "model": "gemini-helium",
+    "reasoning_effort": "xhigh",
     "messages": [{"role": "user", "content": "Hello!"}],
     "stream": true
   }'

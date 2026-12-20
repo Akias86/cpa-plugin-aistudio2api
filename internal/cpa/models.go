@@ -1,13 +1,18 @@
 package cpa
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 	"github.com/Mag1cFall/AIStudio2API/internal/pluginapi"
 )
+
+// CPA retains the per-credential response until it registers that credential again.
+const catalogSyncWait = 10 * time.Second
 
 func (p *Plugin) handleModelStatic(raw []byte) (any, error) {
 	var req pluginapi.StaticModelRequest
@@ -100,6 +105,10 @@ func (p *Plugin) collectCatalogModels() []pluginapi.ModelInfo {
 
 func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.ModelInfo {
 	rawModels := p.collectRawCatalogModels(accountID)
+	if rawModels == nil {
+		return nil
+	}
+	rawModels = filterVisibleModels(rawModels, p.assistantModelsEnabled(), p.hiddenModelSet())
 	searchAliases := boolOrDefault(p.Config().SearchModelAliases, true)
 
 	out := make([]pluginapi.ModelInfo, 0, len(rawModels)*2)
@@ -125,9 +134,10 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 		addModel(info)
 
 		// Register -search alias for models supporting Google Search grounding
-		if searchAliases && m.Capabilities["search"] && !strings.HasSuffix(info.ID, "-search") && !m.Capabilities["assistant_route"] {
+		if searchAliases && !m.Capabilities["assistant_route"] && aistudio.SearchAliasEligible(m) {
 			searchInfo := info
 			searchInfo.ID = info.ID + "-search"
+			searchInfo.Name = "models/" + searchInfo.ID
 			searchInfo.DisplayName = info.DisplayName + " (Search)"
 			addModel(searchInfo)
 		}
@@ -216,29 +226,30 @@ func filterVisibleModels(models []aistudio.Model, allowAssistant bool, hidden ma
 }
 
 func (p *Plugin) collectRawCatalogModels(accountID string) []aistudio.Model {
-	allowAssistant := p.assistantModelsEnabled()
-	hidden := p.hiddenModelSet()
 	rt, err := p.Runtime()
-	if err == nil {
-		if accountID != "" {
-			if catalog := rt.Pool().AccountModels(accountID); len(catalog) > 0 {
-				models := filterVisibleModels(catalog, allowAssistant, hidden)
-				if rt.Pool().BuildEnabled() {
-					if cached := filterVisibleModels(rt.CachedModels(), allowAssistant, hidden); len(cached) > 0 {
-						models = mergeRawModels(models, cached)
-					}
-				}
-				return models
+	if err != nil {
+		return defaultFallbackModels()
+	}
+	if accountID != "" {
+		ctx, cancel := context.WithTimeout(p.pluginCtx(), catalogSyncWait)
+		defer cancel()
+		pool := rt.Pool()
+		catalog, enabled := pool.WaitAccountModels(ctx, accountID)
+		if !enabled {
+			return nil
+		}
+		if len(catalog) > 0 {
+			if pool.BuildEnabled() {
+				return mergeRawModels(catalog, rt.CachedModels())
 			}
-		}
-		if models, err := rt.Admin.CatalogModels(p.pluginCtx()); err == nil && len(models) > 0 {
-			return filterVisibleModels(models, allowAssistant, hidden)
-		}
-		if cached := filterVisibleModels(rt.CachedModels(), allowAssistant, hidden); len(cached) > 0 {
-			return cached
+			return catalog
 		}
 	}
-	return filterVisibleModels(defaultFallbackModels(), allowAssistant, hidden)
+	// The admin snapshot may still predate the most recent account sync.
+	if models := rt.CachedModels(); len(models) > 0 {
+		return models
+	}
+	return defaultFallbackModels()
 }
 
 func convertAIStudioModel(m aistudio.Model) pluginapi.ModelInfo {
@@ -329,15 +340,22 @@ func defaultFallbackModels() []aistudio.Model {
 
 	return []aistudio.Model{
 		{
-			ID:               "models/gemini-4-argon",
-			Name:             "Gemini 4 Argon",
-			Description:      "Google AI Studio Gemini 4 Argon next-generation model",
+			ID:               "models/gemini-helium",
+			Name:             "Gemini Helium",
 			Methods:          []string{"generateContent", "streamGenerateContent", "countTokens"},
 			InputTokenLimit:  1048576,
 			OutputTokenLimit: 65536,
-			ThinkingLevels:   []string{"low", "medium", "high"},
-			ThinkingBudget:   &aistudio.ThinkingBudget{Min: &minBudget, Max: &maxBudgetPro, CanDisable: &canDisableFalse},
-			Capabilities:     map[string]bool{"thinking": true, "search": true, "code_execution": true, "url_context": true, "function_calling": true, "structured_outputs": true},
+			ThinkingLevels:   []string{"minimal", "low", "medium", "high", "xhigh"},
+			Capabilities:     map[string]bool{"chat_model": true, "thinking": true, "google_search": true, "code_execution": true, "function_declarations": true},
+		},
+		{
+			ID:               "models/gemini-4-hydrogen",
+			Name:             "Gemini Hydrogen",
+			Methods:          []string{"generateContent", "streamGenerateContent", "countTokens"},
+			InputTokenLimit:  1048576,
+			OutputTokenLimit: 65536,
+			ThinkingLevels:   []string{"low", "medium", "high", "xhigh"},
+			Capabilities:     map[string]bool{"chat_model": true, "thinking": true, "google_search": true, "code_execution": true, "function_declarations": true},
 		},
 		{
 			ID:               "models/gemini-3.8-flash",
@@ -348,7 +366,7 @@ func defaultFallbackModels() []aistudio.Model {
 			OutputTokenLimit: 65536,
 			ThinkingLevels:   []string{"minimal", "low", "medium", "high"},
 			ThinkingBudget:   &aistudio.ThinkingBudget{Min: &minBudget, Max: &maxBudgetFlash, CanDisable: &canDisableTrue},
-			Capabilities:     map[string]bool{"thinking": true, "search": true, "code_execution": true, "url_context": true, "function_calling": true, "structured_outputs": true},
+			Capabilities:     map[string]bool{"chat_model": true, "thinking": true, "google_search": true, "code_execution": true, "url_context": true, "function_calling": true, "structured_outputs": true},
 		},
 		{
 			ID:               "models/gemini-3.6-flash",
@@ -359,7 +377,7 @@ func defaultFallbackModels() []aistudio.Model {
 			OutputTokenLimit: 65536,
 			ThinkingLevels:   []string{"minimal", "low", "medium", "high"},
 			ThinkingBudget:   &aistudio.ThinkingBudget{Min: &minBudget, Max: &maxBudgetFlash, CanDisable: &canDisableTrue},
-			Capabilities:     map[string]bool{"thinking": true, "search": true, "code_execution": true, "url_context": true, "function_calling": true, "structured_outputs": true},
+			Capabilities:     map[string]bool{"chat_model": true, "thinking": true, "google_search": true, "code_execution": true, "url_context": true, "function_calling": true, "structured_outputs": true},
 		},
 		{
 			ID:               "models/gemini-3.1-pro-preview",
@@ -370,7 +388,7 @@ func defaultFallbackModels() []aistudio.Model {
 			OutputTokenLimit: 65536,
 			ThinkingLevels:   []string{"low", "medium", "high"},
 			ThinkingBudget:   &aistudio.ThinkingBudget{Min: &minBudget, Max: &maxBudgetPro, CanDisable: &canDisableFalse},
-			Capabilities:     map[string]bool{"thinking": true, "search": true, "code_execution": true, "url_context": true, "function_calling": true, "structured_outputs": true},
+			Capabilities:     map[string]bool{"chat_model": true, "thinking": true, "google_search": true, "code_execution": true, "url_context": true, "function_calling": true, "structured_outputs": true},
 		},
 		{
 			ID:               "models/gemini-2.5-flash-image",
@@ -397,6 +415,13 @@ func defaultFallbackModels() []aistudio.Model {
 			Methods:          []string{"embedContent", "batchEmbedContents"},
 			InputTokenLimit:  8192,
 			OutputTokenLimit: 3072,
+		},
+		{
+			ID:               "models/gemini-decision-2",
+			Name:             "Gemini Decision 2",
+			Methods:          []string{"createDecision"},
+			InputTokenLimit:  262144,
+			OutputTokenLimit: 1,
 		},
 		{
 			ID:               "models/gemini-decision-1",
