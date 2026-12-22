@@ -181,7 +181,7 @@ type goWAARuntime struct {
 	bgClosed       bool
 	bgGroup        sync.WaitGroup
 	telemetryGroup sync.WaitGroup
-	unloading atomic.Bool
+	unloading      atomic.Bool
 	// clientHandedOff 表示 HTTP 客户端已通过 Reload 移交给新页面，Close 时不关闭其空闲连接
 	clientHandedOff atomic.Bool
 }
@@ -1146,17 +1146,17 @@ func pageRuntime(options camoufoxnative.Options, client *http.Client, session *s
 }
 
 // CheckSession 以新对话页和需要登录的 GetLoggingContext 核对会话，不启动生成或修改页面存储。
-func CheckSession(ctx context.Context, options camoufoxnative.Options) error {
+func CheckSession(ctx context.Context, options camoufoxnative.Options, catalog *camoufoxnative.PageCatalog) error {
 	runtime, _, err := newGoPageRuntime(options)
 	if err != nil {
 		return err
 	}
 	defer runtime.client.CloseIdleConnections()
-	return runtime.checkSession(ctx)
+	return runtime.checkSession(ctx, catalog)
 }
 
-func (runtime *goWAARuntime) checkSession(ctx context.Context) error {
-	apiKey, _, err := runtime.loadPage(ctx)
+func (runtime *goWAARuntime) checkSession(ctx context.Context, catalog *camoufoxnative.PageCatalog) error {
+	apiKey, document, err := runtime.loadPage(ctx)
 	if err != nil {
 		return err
 	}
@@ -1167,12 +1167,25 @@ func (runtime *goWAARuntime) checkSession(ctx context.Context) error {
 	// A successful HTML response alone is insufficient. Do not reuse an earlier
 	// page's cached result or write the probe's result into a running worker.
 	runtime.storage = &pageStorage{items: make(map[string]string)}
-	extension, _, err := runtime.loggingContextHeader(ctx, apiKey, visitID)
+	extension, logging, err := runtime.loggingContextHeader(ctx, apiKey, visitID)
 	if DefinitiveAuthenticationFailure(err) {
 		return camoufoxnative.ErrAuthenticationRequired
 	}
 	if err == nil && extension == "" {
 		return errors.New("AI Studio 返回空的登录上下文")
+	}
+	if err == nil && catalog != nil {
+		// Quota refresh reads only the page's two catalog RPCs. No worker,
+		// terms acceptance, hidden-model probes or generation requests.
+		bodies := runtime.sendPageRPCs(ctx, apiKey, visitID, extension, pageCatalogStartupRPCs)
+		*catalog = camoufoxnative.PageCatalog{
+			Logging: logging, Tier: bodies[0], Models: bodies[1],
+			Bundle: document.frontendBundle(), DefaultModel: runtime.pageFlags.defaultModel,
+			BuildAgency:           runtime.pageFlags.buildAgency,
+			InteractionModels:     runtime.pageFlags.interactionModels,
+			InteractionBackground: runtime.pageFlags.interactionBackground,
+		}
+		return ctx.Err()
 	}
 	return err
 }

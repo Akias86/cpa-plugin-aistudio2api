@@ -26,6 +26,11 @@ type rpcIdentifierResponse struct {
 
 const credentialRefreshInterval = 30 * time.Minute
 
+type hostSession struct {
+	key              [sha256.Size]byte
+	nextVerification time.Time
+}
+
 func isAIStudioProvider(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "aistudio2api", "aistudio", "google-aistudio", "makersuite":
@@ -257,6 +262,16 @@ func (p *Plugin) handleAuthParse(raw []byte) (any, error) {
 		_, _, state, _ := rt.Pool().CredentialSnapshot(c.id)
 		if expired || state == aistudio.AccountAuthRequired || state == aistudio.AccountRestricted {
 			auth.NextRefreshAfter = time.Now()
+			// CPA can immediately parse the file saved by auth.refresh. A
+			// pending verification must not schedule an endless probe loop.
+			if !expired && state == aistudio.AccountRestricted && rt.Pool().VerificationRequired(c.id) {
+				p.credentialMu.Lock()
+				next := p.hostSessions[c.id].nextVerification
+				p.credentialMu.Unlock()
+				if next.After(auth.NextRefreshAfter) {
+					auth.NextRefreshAfter = next
+				}
+			}
 		}
 	}
 	return pluginapi.AuthParseResponse{Handled: true, Auth: auth}, nil
@@ -318,8 +333,12 @@ func (p *Plugin) applyCredential(ctx context.Context, rt *app.PluginRuntime, c *
 			return err
 		}
 	}
-	if c.state != nil {
-		p.hostSessions[c.id] = hostKey
+	if c.state != nil && p.hostSessions[c.id].key != hostKey {
+		host := hostSession{key: hostKey}
+		if hostKey == sessionKey(cached) {
+			host.nextVerification = p.hostSessions[c.id].nextVerification
+		}
+		p.hostSessions[c.id] = host
 	}
 	if !wasEnabled && boolOrDefault(p.Config().AutoStart, true) {
 		p.startRuntimeAsync(rt)
@@ -352,14 +371,23 @@ func (p *Plugin) handleAuthRefresh(raw []byte) (any, error) {
 	}
 	ctx, cancel := context.WithTimeout(p.pluginCtx(), 30*time.Second)
 	defer cancel()
+	// The host can request an immediate refresh while the asynchronous
+	// auto-start from auth.parse is still queued.
+	if pool.VerificationRequired(c.id) && boolOrDefault(p.Config().AutoStart, true) {
+		_ = rt.EnsureRunning(ctx)
+	}
 	checkErr := rt.RefreshCredential(ctx, c.id)
 	p.credentialMu.Lock()
 	defer p.credentialMu.Unlock()
+	if pool != rt.Pool() {
+		return nil, checkFailedError("刷新期间 AI Studio 服务已重启，请重试")
+	}
 	cfg, session, state, found := pool.CredentialSnapshot(c.id)
 	if !found {
 		return nil, aistudio.ErrAccountNotFound
 	}
-	if err := credentialHealthError(cfg.Enabled, state, pool.VerificationRequired(c.id), checkErr); err != nil {
+	verification := pool.VerificationRequired(c.id)
+	if err := credentialProbeError(cfg.Enabled, state, verification, checkErr); err != nil {
 		return nil, err
 	}
 	if c.state != nil && !p.matchesSession(c.id, sessionKey(*c.state), session) {
@@ -369,7 +397,16 @@ func (p *Plugin) handleAuthRefresh(raw []byte) (any, error) {
 		return nil, loginRequiredError()
 	}
 	c.state = &session
-	return c.refreshResponse(req)
+	response, err := c.refreshResponse(req)
+	if err == nil {
+		host := p.hostSessions[c.id]
+		host.nextVerification = time.Time{}
+		if verification {
+			host.nextVerification = response.NextRefreshAfter
+		}
+		p.hostSessions[c.id] = host
+	}
+	return response, err
 }
 
 func (c credential) refreshResponse(req pluginapi.AuthRefreshRequest) (pluginapi.AuthRefreshResponse, error) {
@@ -382,7 +419,7 @@ func (c credential) refreshResponse(req pluginapi.AuthRefreshRequest) (pluginapi
 
 // Called with credentialMu held. A missing signing cookie must never match another missing one.
 func (p *Plugin) matchesSession(id string, key [sha256.Size]byte, current aistudio.StorageState) bool {
-	return key != [sha256.Size]byte{} && (key == p.hostSessions[id] || key == sessionKey(current))
+	return key != [sha256.Size]byte{} && (key == p.hostSessions[id].key || key == sessionKey(current))
 }
 
 // Track only a digest, not a second copy of the host's signing cookies.

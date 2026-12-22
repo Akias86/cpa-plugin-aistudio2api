@@ -534,6 +534,9 @@ func (p *AccountPool) buildSupportsModelLocked(account *Account, modelID string,
 	found := false
 	for _, model := range account.buildModels {
 		if model.ID == modelID && hasMethod(model, "generateContent") {
+			if !anyTier && !modelAllowedByTier(model, account.BenefitTier) {
+				return false
+			}
 			found = true
 			break
 		}
@@ -580,7 +583,7 @@ func (p *AccountPool) buildSupportsMethodLocked(account *Account, modelID string
 	}
 	for _, model := range account.buildModels {
 		if model.ID == modelID && hasMethod(model, method) {
-			return true
+			return modelAllowedByTier(model, account.BenefitTier)
 		}
 	}
 	return false
@@ -699,28 +702,15 @@ func (p *AccountPool) hasBuildModelLocked(modelID string, method string) bool {
 	return false
 }
 
-// modelSelection 返回目录按模型方法发起的选择：有 generateContent 的按生成，其余按 Build 代理方法，anyTier 为 true 时不检查账户权益
-func modelSelection(modelID string, methods []string, anyTier bool) AccountSelection {
-	selection := AccountSelection{ModelID: modelID, anyTier: anyTier}
+// modelSelection 有 generateContent 时按生成选择，其余按 Build 代理方法选择。
+func modelSelection(modelID string, methods []string) AccountSelection {
+	selection := AccountSelection{ModelID: modelID}
 	if slices.Contains(methods, "generateContent") {
 		selection.Method = "generateContent"
 	} else if index := slices.IndexFunc(buildMethods, func(method string) bool { return slices.Contains(methods, method) }); index >= 0 {
 		selection.Method = buildMethods[index]
 	}
 	return selection
-}
-
-// preferredSelectionMethod 返回 current 与 methods 中按 modelSelection 优先级更高的路由方法
-func preferredSelectionMethod(current string, methods []string) string {
-	if current == "generateContent" || slices.Contains(methods, "generateContent") {
-		return "generateContent"
-	}
-	for _, method := range buildMethods {
-		if current == method || slices.Contains(methods, method) {
-			return method
-		}
-	}
-	return current
 }
 
 type callableCatalog struct {
@@ -731,51 +721,12 @@ type callableCatalog struct {
 // callableModelsLocked 按选号规则返回可调用模型和有效冷却，调用方持有 p.mu。
 // 模型列表本身忽略账户启用、状态与冷却，与选号共用模型绑定、通道规则及已启用的 Build 目录。
 func (p *AccountPool) callableModelsLocked(targets []*Account, now time.Time) map[string]callableCatalog {
-	buildEnabled := p.channelEnabledLocked(ChannelBuild)
-	methodHint := 0
-	if len(p.accounts) > 0 {
-		methodHint = len(p.accounts[0].Models)
-	}
-	methodByID := make(map[string]string, methodHint)
-	for _, account := range p.accounts {
-		for i := range account.Models {
-			m := &account.Models[i]
-			methodByID[m.ID] = preferredSelectionMethod(methodByID[m.ID], m.Methods)
-		}
-		if buildEnabled {
-			for i := range account.buildModels {
-				m := &account.buildModels[i]
-				methodByID[m.ID] = preferredSelectionMethod(methodByID[m.ID], m.Methods)
-			}
-		}
-	}
-	type route struct {
-		selection AccountSelection
-		channels  []Channel
-	}
-	routes := make(map[string]route, len(methodByID))
-	routeFor := func(id string) route {
-		if cached, ok := routes[id]; ok {
-			return cached
-		}
-		selection := AccountSelection{ModelID: id, Method: methodByID[id]}
-		resolved := route{selection: selection, channels: p.selectionChannelsLocked(selection)}
-		routes[id] = resolved
-		return resolved
-	}
 	callable := make(map[string]callableCatalog, len(targets))
 	for _, account := range targets {
 		catalog := callableCatalog{ids: make([]string, 0, len(account.Models))}
-		var added map[string]struct{}
-		if buildEnabled && len(account.buildModels) > 0 {
-			added = make(map[string]struct{}, len(account.Models)+len(account.buildModels))
-		}
-		add := func(selection AccountSelection) {
+		p.visitCallableModelsLocked(account, func(_ Model, selection AccountSelection) {
 			id := selection.ModelID
 			catalog.ids = append(catalog.ids, id)
-			if added != nil {
-				added[id] = struct{}{}
-			}
 			if len(account.runtime.Cooldowns) > 0 {
 				if cd, cooling := p.accountChannelCooldownLocked(account, selection, now); cooling {
 					if catalog.cooldowns == nil {
@@ -784,46 +735,71 @@ func (p *AccountPool) callableModelsLocked(targets []*Account, now time.Time) ma
 					catalog.cooldowns[id] = cd
 				}
 			}
-		}
-		for index := range account.Models {
-			model := &account.Models[index]
-			if scope, bound := p.modelScopeLocked(model.ID); modelUnavailableReason(*model) != "" || bound && !slices.Contains(scope, account.ID) {
-				continue
-			}
-			resolved := routeFor(model.ID)
-			resolved.selection.accountModel = model
-			if p.accountSupportsChannelsLocked(account, resolved.channels, resolved.selection) {
-				add(resolved.selection)
-			}
-		}
-		if added != nil {
-			for i := range account.buildModels {
-				model := &account.buildModels[i]
-				if _, ok := added[model.ID]; ok || modelUnavailableReason(*model) != "" {
-					continue
-				}
-				if scope, bound := p.modelScopeLocked(model.ID); bound && !slices.Contains(scope, account.ID) {
-					continue
-				}
-				resolved := routeFor(model.ID)
-				if slices.Contains(resolved.channels, ChannelBuild) && p.channelSupportsLocked(account, ChannelBuild, resolved.selection) {
-					add(resolved.selection)
-				}
-			}
-		}
+		})
 		slices.Sort(catalog.ids)
 		callable[account.ID] = catalog
 	}
 	return callable
 }
 
-// modelChannelsLocked 返回至少一个启用账户可调用模型的通道，anyTier 为 true 时忽略权益，调用方持有 p.mu
-func (p *AccountPool) modelChannelsLocked(model Model, anyTier bool) []string {
-	selection := modelSelection(model.ID, model.Methods, anyTier)
+// Discovery and quota reporting share the credential's methods, bindings and
+// tier checks. A temporary cooldown does not change a model's entitlement.
+func (p *AccountPool) visitCallableModelsLocked(account *Account, visit func(Model, AccountSelection)) {
+	allowed := func(model Model) bool {
+		scope, bound := p.modelScopeLocked(model.ID)
+		return (!bound || slices.Contains(scope, account.ID)) && modelUnavailableReason(model) == "" &&
+			modelAllowedByTier(model, account.BenefitTier)
+	}
+	var listed map[string]bool
+	if p.channelEnabledLocked(ChannelBuild) && len(account.buildModels) > 0 {
+		listed = make(map[string]bool, len(account.Models))
+	}
+	for i := range account.Models {
+		model := &account.Models[i]
+		if listed != nil {
+			// The account's Playground entry is authoritative for shared IDs.
+			listed[model.ID] = true
+		}
+		if !allowed(*model) {
+			continue
+		}
+		selection := modelSelection(model.ID, model.Methods)
+		selection.accountModel = model
+		if p.accountSupportsAnyChannelLocked(account, selection) {
+			visit(*model, selection)
+		}
+	}
+	if listed == nil {
+		return
+	}
+	for _, model := range account.buildModels {
+		if listed[model.ID] || !allowed(model) {
+			continue
+		}
+		selection := modelSelection(model.ID, model.Methods)
+		if !slices.Contains(p.selectionChannelsLocked(selection), ChannelBuild) ||
+			!p.channelSupportsLocked(account, ChannelBuild, selection) {
+			continue
+		}
+		if selection.Method != "generateContent" {
+			model.Methods = buildPublicMethods(model)
+			if len(model.Methods) == 0 {
+				continue
+			}
+		}
+		listed[model.ID] = true
+		visit(model, selection)
+	}
+}
+
+// modelChannelsLocked 返回至少一个启用账户可调用模型的通道，调用方持有 p.mu。
+func (p *AccountPool) modelChannelsLocked(model Model) []string {
+	selection := modelSelection(model.ID, model.Methods)
+	scope, bound := p.modelScopeLocked(model.ID)
 	var channels []string
 	for _, channel := range p.selectionChannelsLocked(selection) {
 		for _, account := range p.accounts {
-			if account.Config.Enabled && p.channelSupportsLocked(account, channel, selection) {
+			if account.Config.Enabled && (!bound || slices.Contains(scope, account.ID)) && p.channelSupportsLocked(account, channel, selection) {
 				channels = append(channels, string(channel))
 				break
 			}

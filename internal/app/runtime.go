@@ -108,8 +108,8 @@ func newRuntime(
 	if err != nil {
 		return nil, nil, nil, errors.Join(err, workers.Close())
 	}
-	pool.SetSessionCheck(func(ctx context.Context, account *aistudio.Account) error {
-		return aistudio.CheckSession(ctx, workers.workerConfig(account))
+	pool.SetSessionProbe(func(ctx context.Context, account *aistudio.Account, catalog *camoufoxnative.PageCatalog) error {
+		return aistudio.CheckSession(ctx, workers.workerConfig(account), catalog)
 	})
 	protected := aistudio.NewWorkerProtectedTransport(aistudio.WorkerProtectedTransportOptions{
 		Transport: transport, Workers: workers, SetupTimeout: cfg.InitTimeout,

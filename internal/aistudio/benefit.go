@@ -196,7 +196,8 @@ func modelUnavailableReason(model Model) string {
 // modelAllowedByTier 按 docs/protocol.md「账户权益」校验账户权益是否满足模型 AccessModes（3=Pro/Ultra，4=Ultra）
 func modelAllowedByTier(model Model, tier BenefitTier) bool {
 	if len(model.AccessModes) == 0 {
-		return true
+		// A paid flag alone does not establish a subscription entitlement.
+		return !model.Paid
 	}
 	for _, mode := range model.AccessModes {
 		switch mode {

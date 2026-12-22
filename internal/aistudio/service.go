@@ -587,21 +587,14 @@ func (s *PooledService) verifySteps(ctx context.Context, accountID string) func(
 	return enter
 }
 
-// checkAccountVerification 在租约内以目录选出的大额度低价对话模型发起最小生成请求核对验证状态
-// - 首次遇上游 403/code 7 拒绝时同账户重试一次；成功则解除受限
-// - 上游仍拒绝账户时按对应原因保持受限，其余失败保持受限并返回原错误
+// checkAccountVerification 只对当前租约发送一次最小请求。仅完整成功才解除限制。
 func (s *PooledService) checkAccountVerification(ctx context.Context, lease *AccountLease) error {
 	accountID := lease.Account().ID
 	model, err := s.pool.VerificationModel(accountID)
 	if err != nil {
 		return err
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		err = s.verificationGeneration(ctx, lease, model)
-		if _, rejected := AccountRejectionCooldown(err); !rejected {
-			break
-		}
-	}
+	err = s.verificationGeneration(ctx, lease, model)
 	if denial := RestrictionDenial(err); denial != nil {
 		return s.pool.MarkRestricted(accountID, denial)
 	}
@@ -614,18 +607,29 @@ func (s *PooledService) checkAccountVerification(ctx context.Context, lease *Acc
 // verificationGeneration 在租约内以 model 发一次最小生成请求并读完响应，返回生成或读取中的错误
 func (s *PooledService) verificationGeneration(ctx context.Context, lease *AccountLease, model string) error {
 	events, err := s.Generate(ContextWithAccountLease(ctx, lease), GenerateRequest{
-		Model: model, AccountID: lease.Account().ID, Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "Hi"}}}},
+		Model:            model,
+		AccountID:        lease.Account().ID,
+		Contents:         []Content{{Role: RoleUser, Parts: []Part{{Text: "Hi"}}}},
+		Config:           GenerationConfig{MaxOutputTokens: new(int64(1))},
+		MaxRegenerations: new(0),
 	})
 	if err != nil {
 		return err
 	}
+	finished := false
 	for event := range events {
-		if event.Kind == EventError {
+		switch event.Kind {
+		case EventFinish:
+			finished = true
+		case EventError:
 			err = event.Err
 		}
 	}
 	if err == nil {
 		err = ctx.Err()
+	}
+	if err == nil && !finished {
+		return io.ErrUnexpectedEOF
 	}
 	return err
 }

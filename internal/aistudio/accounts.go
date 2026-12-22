@@ -357,10 +357,10 @@ type Account struct {
 	buildModels   []Model
 	cachedCatalog modelCatalog
 	// cachedModelIDs 与 cachedMigrated 缓存按 ID 排序的模型列表，仅在 Models 切片指针或长度变化时重算，由 pool.mu 保护
-	cachedModelsPtr  *Model
-	cachedModelsLen  int
-	cachedModelIDs   []string
-	cachedMigrated   []string
+	cachedModelsPtr *Model
+	cachedModelsLen int
+	cachedModelIDs  []string
+	cachedMigrated  []string
 	// catalogSyncedAt 是目录缓存最近一次同步的时刻，没有一致的缓存时为零值
 	catalogSyncedAt time.Time
 	// hiddenModels 是目录中官网隐藏模型 ID 到依据模型 ID 的映射，hiddenDiscovered 表示该目录同步时探测过官网隐藏模型
@@ -658,7 +658,7 @@ type AccountPool struct {
 	changed               chan struct{}
 	assistantEnabled      bool
 	// sessionCheck 以官网页面的方式打开 AI Studio 检查账户会话，为空时认证失败直接标记需要重新登录
-	sessionCheck func(context.Context, *Account) error
+	sessionCheck func(context.Context, *Account, *camoufoxnative.PageCatalog) error
 	// generateContentAccounts 是被迁移到任务接口的模型改走 GenerateContent 的账户
 	generateContentAccounts map[string]bool
 	// buildChatAccounts 是专用于 -build 对话模型的账户，为空时不区分
@@ -1112,14 +1112,14 @@ func (p *AccountPool) CatalogModels(models []Model) []Model {
 		}
 		model.Channels = nil
 		if model.Unavailable = modelUnavailableReason(model); model.Unavailable == "" {
-			model.Channels = p.modelChannelsLocked(model, false)
+			model.Channels = p.modelChannelsLocked(model)
 		}
 		catalog = append(catalog, model)
 	}
 	return callableFirst(catalog)
 }
 
-// PublicModels 返回已启用通道可以提供的目录项，只因账户订阅权益不足而无法调用的模型同样列出且通道为空，本服务调用不了的模型不列出，按 callableFirst 排列
+// PublicModels 只返回至少一个启用账户有权限且通道支持的目录项。
 func (p *AccountPool) PublicModels(models []Model) []Model {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1131,8 +1131,8 @@ func (p *AccountPool) PublicModels(models []Model) []Model {
 		if modelUnavailableReason(model) != "" {
 			continue
 		}
-		model.Channels = p.modelChannelsLocked(model, false)
-		if len(model.Channels) == 0 && len(p.modelChannelsLocked(model, true)) == 0 {
+		model.Channels = p.modelChannelsLocked(model)
+		if len(model.Channels) == 0 {
 			continue
 		}
 		public = append(public, model)
@@ -1854,7 +1854,7 @@ func (l *AccountLease) confirmAuthenticationFailureAt(ctx context.Context, cause
 	if check != nil && !errors.Is(cause, camoufoxnative.ErrAuthenticationRequired) {
 		l.sessionOnce.Do(func() {
 			_, l.sessionErr, _ = l.pool.sessions.Do(l.account.ID, func() (any, error) {
-				err := check(ctx, l.account)
+				err := check(ctx, l.account, nil)
 				if err != nil && !errors.Is(err, camoufoxnative.ErrAuthenticationRequired) {
 					slog.Warn("账户会话检查失败", "account", l.account.ID, "error", err)
 				}
@@ -1916,7 +1916,8 @@ func (l *AccountLease) markAuthenticationStateAt(required bool, reason string, c
 	} else if required {
 		l.account.State = AccountAuthRequired
 	} else if l.account.State == AccountAuthRequired {
-		l.account.State = AccountReady
+		l.account.State = initialAccountState(l.account.Config, l.account.StorageState, l.account.runtime)
+		l.account.stateMessage = l.account.runtime.Restricted
 	}
 	if required {
 		l.account.stateMessage = strings.TrimSpace(reason)
@@ -2749,11 +2750,18 @@ func (l *AccountLease) releaseLocked() {
 
 // SetCatalog 替换账户的权益等级与实时模型目录
 func (p *AccountPool) SetCatalog(accountID string, tier BenefitTier, models []Model) error {
+	return p.setCatalog(context.Background(), accountID, tier, models, time.Time{})
+}
+
+func (p *AccountPool) setCatalog(ctx context.Context, accountID string, tier BenefitTier, models []Model, checkedAt time.Time) error {
 	fingerprint, err := accountCatalogFingerprint(tier, models)
 	if err != nil {
 		return err
 	}
-	_, err = p.updateRuntime(accountID, func(account *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
+	_, err = p.updateRuntimeContext(ctx, accountID, func(account *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
+		if !checkedAt.IsZero() && (!account.Config.Enabled || account.initializedAt.After(checkedAt)) {
+			return false, nil, ErrNoEligibleAccount
+		}
 		previousGeneration := account.modelAccessGeneration
 		firstCatalog := account.initializedAt.IsZero()
 		tierChanged := account.BenefitTier != tier
@@ -2787,7 +2795,7 @@ func (p *AccountPool) SetCatalog(accountID string, tier BenefitTier, models []Mo
 		}
 		runtimeState.BenefitTier = tier
 		runtimeState.CatalogFingerprint = fingerprint
-		if runtimeState.Restricted != "" && !verificationRestriction(runtimeState.Restricted) {
+		if checkedAt.IsZero() && runtimeState.Restricted != "" && !verificationRestriction(runtimeState.Restricted) {
 			runtimeState.Restricted = ""
 			runtimeChanged = true
 		}
@@ -3584,10 +3592,10 @@ func (p *AccountPool) verificationRestricted(accountID string) bool {
 	return account != nil && verificationRestriction(account.runtime.Restricted)
 }
 
-// clearRestriction 解除账户的服务受限并删除 runtime-state.json 中的记录
+// clearRestriction 仅解除已核实的验证限制，保留复查期间出现的其他访问限制。
 func (p *AccountPool) clearRestriction(accountID string) error {
 	_, err := p.updateRuntime(accountID, func(_ *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
-		if runtimeState.Restricted == "" {
+		if !verificationRestriction(runtimeState.Restricted) {
 			return false, nil, nil
 		}
 		runtimeState.Restricted = ""
@@ -4099,7 +4107,13 @@ func (p *AccountPool) BootstrapModels(accountID string) ([]string, error) {
 	return models, nil
 }
 
-// VerificationModel 从账户实时目录选用官网默认模型开关的模型，不合格时取目录首个可用对话模型用于验证状态核对
+// VerificationModelID is the only model used for account verification probes.
+const VerificationModelID = "gemma-4-26b-a4b-it"
+
+var ErrVerificationModelUnavailable = errors.New("当前账号的模型目录不可用或不支持 " + VerificationModelID + "，无法复查账号验证状态")
+
+// VerificationModel requires the exact model in this account's live catalog.
+// Neither the page default nor an alias should silently select a different model.
 func (p *AccountPool) VerificationModel(accountID string) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -4107,24 +4121,22 @@ func (p *AccountPool) VerificationModel(accountID string) (string, error) {
 	if account == nil {
 		return "", fmt.Errorf("账户不存在: %s", accountID)
 	}
-	if account.defaultModel != "" {
-		for _, model := range account.Models {
-			if modelMatchesID(model, account.defaultModel) && verificationModelEligible(account, model) {
-				return model.ID, nil
-			}
-		}
+	if !account.Config.Enabled {
+		return "", ErrNoEligibleAccount
 	}
 	for _, model := range account.Models {
-		if verificationModelEligible(account, model) {
+		if model.ID == VerificationModelID && verificationModelEligible(account, model) {
 			return model.ID, nil
 		}
 	}
-	return "", fmt.Errorf("账户 %s 的实时目录没有可用于验证核对的对话模型", account.ID)
+	return "", ErrVerificationModelUnavailable
 }
 
 func verificationModelEligible(account *Account, model Model) bool {
+	// Capability 64 allows sending maxOutputTokens. Without it the client
+	// would silently omit the one-token limit.
 	if model.Hidden || !hasMethod(model, "generateContent") || !modelAllowedByTier(model, account.BenefitTier) ||
-		!model.Capabilities["chat_model"] || model.Capabilities["assistant_route"] {
+		!model.Capabilities["chat_model"] || !model.Capabilities["capability_code_64"] || model.Capabilities["assistant_route"] {
 		return false
 	}
 	for _, excluded := range []string{"image_route", "video_route", "speech_route", "music_route", "transcription_output", "interactions_api"} {
@@ -4305,6 +4317,18 @@ func (p *AccountPool) RoutingStrategy() string {
 
 // SetSessionCheck 设置认证失败后确认账户会话是否失效的检查
 func (p *AccountPool) SetSessionCheck(check func(context.Context, *Account) error) {
+	if check == nil {
+		p.SetSessionProbe(nil)
+		return
+	}
+	p.SetSessionProbe(func(ctx context.Context, account *Account, _ *camoufoxnative.PageCatalog) error {
+		return check(ctx, account)
+	})
+}
+
+// SetSessionProbe installs a login checker that can also read the page catalog
+// when a quota request supplies a non-nil destination.
+func (p *AccountPool) SetSessionProbe(check func(context.Context, *Account, *camoufoxnative.PageCatalog) error) {
 	p.mu.Lock()
 	p.sessionCheck = check
 	p.mu.Unlock()
@@ -4362,6 +4386,10 @@ func (p *AccountPool) setAccountState(accountID string, state AccountState, reas
 	}
 	if !account.Config.Enabled {
 		account.State = AccountDisabled
+	} else if state == AccountReady && account.runtime.Restricted != "" {
+		// Replacing login cookies does not resolve a Google access restriction.
+		account.State = AccountRestricted
+		reason = account.runtime.Restricted
 	} else {
 		account.State = state
 	}
@@ -5587,9 +5615,32 @@ func timePointer(value time.Time) *time.Time {
 	return &copy
 }
 
-// WaitAccountModels joins the catalog sync started by login, import or enable.
-// A caller deadline only ends the wait, leaving the sync and last catalog intact.
-func (p *AccountPool) WaitAccountModels(ctx context.Context, id string) (models []Model, enabled bool) {
+// CallableModels returns the union of the enabled accounts' entitled catalogs.
+// The bool distinguishes startup without credentials from an empty entitlement.
+func (p *AccountPool) CallableModels() ([]Model, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var lists [][]Model
+	for _, account := range p.accounts {
+		if account.Config.Enabled {
+			lists = append(lists, p.accountModelsLocked(account))
+		}
+	}
+	return mergeModels(lists...), len(lists) > 0
+}
+
+func (p *AccountPool) accountModelsLocked(account *Account) []Model {
+	var models []Model
+	p.visitCallableModelsLocked(account, func(model Model, _ AccountSelection) {
+		models = append(models, model)
+	})
+	return models
+}
+
+// WaitAccountModels joins the catalog sync started by login, import or enable
+// and returns only the models this credential can provide.
+// needsSync only applies to first use. Empty or fully filtered catalogs are final.
+func (p *AccountPool) WaitAccountModels(ctx context.Context, id string) (models []Model, needsSync bool) {
 	for {
 		p.mu.Lock()
 		acc := p.byID[id]
@@ -5598,9 +5649,11 @@ func (p *AccountPool) WaitAccountModels(ctx context.Context, id string) (models 
 			return nil, false
 		}
 		if acc.transition.operation != AccountSyncing || ctx.Err() != nil {
-			models = cloneModels(acc.Models)
+			needsSync = acc.initializedAt.IsZero() && len(acc.Models) == 0 && len(acc.buildModels) == 0 &&
+				acc.State == AccountReady && ctx.Err() == nil
+			models = cloneModels(p.accountModelsLocked(acc))
 			p.mu.Unlock()
-			return models, true
+			return models, needsSync
 		}
 		changed := p.changed
 		p.mu.Unlock()

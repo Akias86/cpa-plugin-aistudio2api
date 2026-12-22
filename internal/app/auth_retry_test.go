@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,6 +14,90 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
+
+type verificationCatalog struct {
+	modelCatalogService
+	probe func(context.Context, string, bool) error
+}
+
+func (c verificationCatalog) RefreshAccountState(ctx context.Context, id string, wait bool) (aistudio.AccountRefresh, error) {
+	return aistudio.AccountRefresh{}, c.probe(ctx, id, wait)
+}
+
+func TestAuthRefreshSharesVerificationAndKeepsInconclusiveBlock(t *testing.T) {
+	cfg := config.Default()
+	cfg.AuthStates, cfg.AutoStart, cfg.Proxy = t.TempDir(), false, "http://127.0.0.1:1"
+	cfg.WAABackend = config.WAABackendSpiderMonkey
+	const id = "verify@example.com"
+	ac := aistudio.DefaultAccountConfig(id)
+	ac.Locale, ac.Timezone = "en-US", "UTC"
+	state, err := aistudio.ParseCookieText("SAPISID=one; __Secure-1PAPISID=two; __Secure-3PAPISID=three; __Secure-1PSID=four")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, publish, err := aistudio.NewAccountStore(cfg.AuthStates).Create(ac, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publish.Release(); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := NewPluginRuntime(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	pool := rt.Pool()
+	if _, err := pool.SetEnabled(id, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.MarkRestricted(id, &camoufoxnative.AccessDenial{
+		Err: camoufoxnative.ErrAccountVerification, URL: camoufoxnative.AccountVerificationURL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var probes, logins atomic.Int32
+	started, resume := make(chan struct{}), make(chan struct{})
+	pool.SetSessionCheck(func(context.Context, *aistudio.Account) error { logins.Add(1); return nil })
+	service := rt.Manager.current.service.(*trackedService)
+	original := service.catalog
+	defer func() { service.catalog = original }()
+	service.catalog = verificationCatalog{original, func(ctx context.Context, got string, wait bool) error {
+		if got != id || !wait {
+			t.Errorf("incorrect verification scope: id=%s wait=%v", got, wait)
+		}
+		if probes.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-resume:
+			return aistudio.ErrVerificationModelUnavailable
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
+	defer service.state.Store(service.state.Load())
+	service.state.Store(serviceRunning)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- rt.RefreshCredential(ctx, id) }()
+	select {
+	case <-started:
+	case err := <-result:
+		t.Fatalf("skipped verification: %v", err)
+	case <-ctx.Done():
+		t.Fatal("probe did not start")
+	}
+	short, stop := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer stop()
+	err = rt.RefreshCredential(short, id)
+	close(resume)
+	first := <-result
+	if !errors.Is(err, context.DeadlineExceeded) || first != nil || probes.Load() != 1 || logins.Load() != 1 || !pool.VerificationRequired(id) {
+		t.Fatalf("first=%v second=%v probes=%d logins=%d pending=%v", first, err, probes.Load(), logins.Load(), pool.VerificationRequired(id))
+	}
+}
 
 type expiredCatalog struct {
 	modelCatalogService

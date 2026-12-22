@@ -58,15 +58,20 @@ func (p *Plugin) handleQuotaFetch(raw []byte) (any, error) {
 	}
 	ctx, cancel := context.WithTimeout(p.pluginCtx(), sessionCheckTimeout)
 	defer cancel()
-	checkErr := pool.CheckAccountSession(ctx, c.id)
+	checkErr := rt.RefreshQuotaCatalog(ctx, pool, c.id)
 	status, found := pool.AdminAccountStatus(c.id)
 	if !found {
 		return nil, aistudio.ErrAccountNotFound
 	}
-	if err := credentialHealthError(status.Enabled, status.State, status.VerificationRequired, checkErr); err != nil {
+	if err := credentialProbeError(status.Enabled, status.State, status.VerificationRequired, checkErr); err != nil {
 		return nil, err
 	}
-	return p.quotaResponse(status, time.Now()), nil
+	var verificationModelMissing bool
+	if status.VerificationRequired {
+		_, err := pool.VerificationModel(c.id)
+		verificationModelMissing = err != nil
+	}
+	return p.quotaResponse(status, time.Now(), verificationModelMissing), nil
 }
 
 // The host's in-memory switch can change before its auth file is re-parsed.
@@ -84,7 +89,7 @@ func (p *Plugin) hostCredentialDisabled(req pluginapi.QuotaFetchRequest) bool {
 
 // The Studio catalog has no remaining-balance field. Report counts separately
 // and emit a zero-availability bucket only for a known, active cooldown.
-func (p *Plugin) quotaResponse(status aistudio.AccountStatus, now time.Time) pluginapi.QuotaFetchResponse {
+func (p *Plugin) quotaResponse(status aistudio.AccountStatus, now time.Time, verificationModelMissing bool) pluginapi.QuotaFetchResponse {
 	tier := status.BenefitTier
 	plan := "Google AI Studio"
 	if tier == "" || strings.EqualFold(tier, "unknown") {
@@ -94,7 +99,7 @@ func (p *Plugin) quotaResponse(status aistudio.AccountStatus, now time.Time) plu
 	}
 	hidden := p.hiddenModelSet()
 	allowAssistant := p.assistantModelsEnabled()
-	catalog := make(map[string]bool, len(status.Models))
+	catalog := make(map[string]bool, len(status.CallableModels))
 	addVisible := func(id string) bool {
 		id = strings.TrimPrefix(strings.TrimSpace(id), "models/")
 		if id == "" || hidden[strings.ToLower(id)] || (!allowAssistant && aistudio.IsAssistantModelID(id)) || catalog[id] {
@@ -127,23 +132,34 @@ func (p *Plugin) quotaResponse(status aistudio.AccountStatus, now time.Time) plu
 			available++
 		}
 	}
-	for _, id := range status.Models {
-		addVisible(id)
-	}
-	label := "登录已验证 · 目录模型"
+	label := "登录已验证 · 有权限的模型"
 	switch {
 	case status.CatalogError != "" || status.Message != "":
-		label = "目录刷新失败 · 缓存模型"
+		label = "目录刷新失败 · 缓存权限"
+	case len(catalog) == 0 && len(status.Models) > 0:
+		label = "当前套餐或通道无可用模型"
 	case len(catalog) == 0:
 		label = "登录已验证 · 目录为空"
 	case status.State == aistudio.AccountBusy:
-		label = "账号忙碌 · 目录模型"
+		label = "账号忙碌 · 有权限的模型"
+	}
+	availableLabel := "支持且未冷却的模型"
+	if status.VerificationRequired {
+		plan += " · 需验证账号"
+		if status.CatalogError == "" {
+			label = "登录有效 · 有权限的模型"
+		}
+		availableLabel = "请完成 Google 账号验证后刷新凭证 · 可用模型"
+		if verificationModelMissing {
+			availableLabel = "验证模型 " + aistudio.VerificationModelID + " 不可用 · 可用模型"
+		}
+		available = 0
 	}
 	resp := pluginapi.QuotaFetchResponse{
 		Subscription: &pluginapi.QuotaSubscription{Plan: plan, TierName: tier, TierID: strings.ToLower(tier)},
 		Summary: []pluginapi.QuotaMetric{
 			{Key: "models", Label: label, Value: float64(len(catalog)), Format: "number"},
-			{Key: "available_models", Label: "支持且未冷却的模型", Value: float64(available), Format: "number"},
+			{Key: "available_models", Label: availableLabel, Value: float64(available), Format: "number"},
 		},
 	}
 	if len(buckets) > 0 {

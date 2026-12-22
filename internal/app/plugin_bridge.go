@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
+	"golang.org/x/sync/singleflight"
 )
 
 type pinnedAccountContextKey struct{}
@@ -45,10 +47,11 @@ func PinnedAccountIDFromContext(ctx context.Context) string {
 
 // PluginRuntime wraps runtimeManager and api.NewHandler for CLIProxyAPI plugin execution.
 type PluginRuntime struct {
-	Manager *runtimeManager
-	Admin   api.AdminService
-	Handler http.Handler
-	Config  config.Config
+	Manager            *runtimeManager
+	Admin              api.AdminService
+	Handler            http.Handler
+	Config             config.Config
+	verificationChecks singleflight.Group
 }
 
 // NewPluginRuntime creates and initializes a PluginRuntime from config.Config.
@@ -308,6 +311,10 @@ func (rt *PluginRuntime) Store() *aistudio.AccountStore {
 // Running workers must reload their page to exercise cookie renewal and avoid
 // treating an old, cached model catalog as proof of a valid session.
 func (rt *PluginRuntime) RefreshCredential(ctx context.Context, accountID string) error {
+	rt.Manager.WaitLaunch(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	rt.Manager.mu.RLock()
 	ts, _ := rt.Manager.current.service.(*trackedService)
 	rt.Manager.mu.RUnlock()
@@ -317,19 +324,52 @@ func (rt *PluginRuntime) RefreshCredential(ctx context.Context, accountID string
 	if !ts.Running() {
 		return ts.pool.CheckAccountSession(ctx, accountID)
 	}
-	_, err := ts.syncAccountModels(ctx, accountID, true)
-	return err
+	if !ts.pool.VerificationRequired(accountID) {
+		_, err := ts.syncAccountModels(ctx, accountID, true)
+		return err
+	}
+
+	// Only a generation can resolve a verification denial. Share an in-flight
+	// probe for the same login, keeping each caller's own deadline.
+	_, generation, ok := ts.pool.StorageStateSnapshot(accountID)
+	if !ok {
+		return aistudio.ErrAccountNotFound
+	}
+	key := fmt.Sprintf("%p:%s:%d", ts, accountID, generation)
+	done := rt.verificationChecks.DoChan(key, func() (any, error) {
+		_, err := ts.refreshAccountState(ctx, accountID, true)
+		// A model failure (e.g. 429) is inconclusive about login. Keep the
+		// restriction and check the session independently before reporting it.
+		if err != nil && ctx.Err() == nil && !aistudio.DefinitiveAuthenticationFailure(err) &&
+			aistudio.RestrictionDenial(err) == nil && ts.pool.VerificationRequired(accountID) {
+			err = ts.pool.CheckAccountSession(ctx, accountID)
+		}
+		return nil, err
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case result := <-done:
+		return result.Err
+	}
 }
 
-// CachedModels returns the currently cached models across accounts.
-func (rt *PluginRuntime) CachedModels() []aistudio.Model {
+// RefreshQuotaCatalog reads the tier and model list for the selected login.
+// It works even when generation workers are stopped.
+func (rt *PluginRuntime) RefreshQuotaCatalog(ctx context.Context, pool *aistudio.AccountPool, accountID string) error {
 	rt.Manager.mu.RLock()
 	ts, _ := rt.Manager.current.service.(*trackedService)
 	rt.Manager.mu.RUnlock()
-	if ts == nil {
-		return nil
+	if ts == nil || ts.pool != pool || ts.pooled == nil {
+		return aistudio.ErrNoEligibleAccount
 	}
-	return ts.catalog.CachedModels()
+	if err := ts.pooled.RefreshQuotaCatalog(ctx, accountID); err != nil {
+		return err
+	}
+	ts.modelSyncMu.Lock()
+	ts.replaceModelSnapshot(ts.catalog.CachedModels())
+	ts.modelSyncMu.Unlock()
+	return nil
 }
 
 // RecentLogs returns recent runtime logs.

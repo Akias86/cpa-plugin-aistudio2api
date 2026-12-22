@@ -22,16 +22,16 @@ func (p *Plugin) checkSelectedCredential(pool *aistudio.AccountPool, c credentia
 	cfg, current, state, found := pool.CredentialSnapshot(c.id)
 	if c.expired() {
 		key := sessionKey(*c.state)
-		if key == [32]byte{} || key != p.hostSessions[c.id] || key == sessionKey(current) || !current.HasValidSigningCookies(time.Now()) {
+		if key == [32]byte{} || key != p.hostSessions[c.id].key || key == sessionKey(current) || !current.HasValidSigningCookies(time.Now()) {
 			return loginRequiredError()
 		}
 	}
 	if !found {
 		return aistudio.ErrAccountNotFound
 	}
-	verification := state == aistudio.AccountRestricted && pool.VerificationRequired(c.id)
-	if err := credentialHealthError(cfg.Enabled, state, verification, nil); err != nil {
-		return err
+	// Cached denials block execution, not a fresh check of this same session.
+	if !cfg.Enabled || state == aistudio.AccountDisabled || state == aistudio.AccountUnavailable {
+		return credentialHealthError(cfg.Enabled, state, false, nil)
 	}
 	if c.state == nil {
 		return nil
@@ -59,6 +59,15 @@ func checkFailedError(message string) *pluginabi.Error {
 	return err
 }
 
+// CPA treats a failed auth.refresh as an expired token. A verified login and
+// permission to generate are separate: keep the latter blocked until tested.
+func credentialProbeError(enabled bool, state aistudio.AccountState, verification bool, checkErr error) error {
+	if enabled && state == aistudio.AccountRestricted && verification && checkErr == nil {
+		return nil
+	}
+	return credentialHealthError(enabled, state, verification, checkErr)
+}
+
 // credentialHealthError keeps login, access and transport failures distinct.
 // Never forward raw page redirects, proxy URLs or cookie contents to the host.
 func credentialHealthError(enabled bool, state aistudio.AccountState, verification bool, checkErr error) error {
@@ -66,12 +75,12 @@ func credentialHealthError(enabled bool, state aistudio.AccountState, verificati
 	switch {
 	case !enabled || state == aistudio.AccountDisabled:
 		return disabledCredentialError()
-	case state == aistudio.AccountRestricted || aistudio.RestrictionDenial(checkErr) != nil:
-		if verification || errors.Is(checkErr, camoufoxnative.ErrAccountVerification) {
-			return pluginabi.NewError("verification_required", "请先在 Google 官网完成账号验证", http.StatusForbidden)
+	case (state == aistudio.AccountRestricted && checkErr == nil) || aistudio.RestrictionDenial(checkErr) != nil:
+		if (verification && checkErr == nil) || errors.Is(checkErr, camoufoxnative.ErrAccountVerification) {
+			return pluginabi.NewError("verification_required", "请在 "+camoufoxnative.AccountVerificationURL+" 完成账号验证后刷新凭证", http.StatusForbidden)
 		}
 		return pluginabi.NewError("account_restricted", "Google 已限制此账号使用 AI Studio", http.StatusForbidden)
-	case state == aistudio.AccountAuthRequired || aistudio.DefinitiveAuthenticationFailure(checkErr):
+	case (state == aistudio.AccountAuthRequired && checkErr == nil) || aistudio.DefinitiveAuthenticationFailure(checkErr):
 		return loginRequiredError()
 	case state == aistudio.AccountUnavailable:
 		return checkFailedError("AI Studio 账号暂不可用，请检查凭证和运行日志")

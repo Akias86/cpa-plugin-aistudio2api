@@ -5,14 +5,17 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
@@ -693,7 +696,18 @@ func atomicWrite(filePath string, data []byte, mode os.FileMode, createDir bool)
 	if err := temporary.Close(); err != nil {
 		return fmt.Errorf("关闭临时文件: %w", err)
 	}
-	if err := os.Rename(temporaryPath, target); err != nil {
+	// A concurrent reader on Windows can briefly prevent replacing a state
+	// file. Retry the same atomic rename without removing the old credential.
+	err = os.Rename(temporaryPath, target)
+	if runtime.GOOS == "windows" {
+		const sharingViolation = syscall.Errno(32) // ERROR_SHARING_VIOLATION
+		for delay := 5 * time.Millisecond; delay <= 80*time.Millisecond &&
+			(errors.Is(err, os.ErrPermission) || errors.Is(err, sharingViolation)); delay *= 2 {
+			time.Sleep(delay)
+			err = os.Rename(temporaryPath, target)
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("替换文件: %w", err)
 	}
 	return nil

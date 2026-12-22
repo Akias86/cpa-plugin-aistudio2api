@@ -2,6 +2,7 @@ package aistudio
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -89,11 +90,11 @@ func TestResolveInitialPageModelFallbackOrder(t *testing.T) {
 	}
 }
 
-func TestVerificationModelUsesDefaultThenFirstEligible(t *testing.T) {
+func TestVerificationModelNeverFallsBackToAnotherModel(t *testing.T) {
 	models := []Model{
-		{ID: "imagen-4", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "image_route": true}},
-		{ID: "gemini-4-neon", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}, AccessModes: []int64{3}},
-		{ID: "gemini-4-hydrogen", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}},
+		{ID: "gemini-4-hydrogen", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true},
+			CapabilityOptions: map[string][]string{"aliases": {VerificationModelID}}},
+		{ID: "gemma-4-26b-a4b-it", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true, "capability_code_64": true}},
 	}
 	pool := NewAccountPool([]*Account{{
 		ID:          "verify-free",
@@ -102,19 +103,18 @@ func TestVerificationModelUsesDefaultThenFirstEligible(t *testing.T) {
 		Config:      AccountConfig{Enabled: true},
 	}}, 1)
 
-	// 未设默认开关时选首个符合账户权益的对话模型
-	if got, err := pool.VerificationModel("verify-free"); err != nil || got != "gemini-4-hydrogen" {
-		t.Fatalf("未设默认开关 got=(%q,%v), want gemini-4-hydrogen", got, err)
-	}
-	// 默认开关可用时直接选用默认开关模型
 	pool.SetDefaultModel("verify-free", "models/gemini-4-hydrogen")
-	if got, err := pool.VerificationModel("verify-free"); err != nil || got != "gemini-4-hydrogen" {
-		t.Fatalf("默认开关可用时 got=(%q,%v), want gemini-4-hydrogen", got, err)
+	if got, err := pool.VerificationModel("verify-free"); err != nil || got != "gemma-4-26b-a4b-it" {
+		t.Fatalf("got=(%q,%v), want gemma-4-26b-a4b-it", got, err)
 	}
-	// 默认开关不符合免费账户权益时回退首个符合权益的对话模型
-	pool.SetDefaultModel("verify-free", "models/gemini-4-neon")
-	if got, err := pool.VerificationModel("verify-free"); err != nil || got != "gemini-4-hydrogen" {
-		t.Fatalf("默认开关不合权益时 got=(%q,%v), want gemini-4-hydrogen", got, err)
+	models[1].AccessModes = []int64{3}
+	if got, err := pool.VerificationModel("verify-free"); got != "" || !errors.Is(err, ErrVerificationModelUnavailable) {
+		t.Fatalf("ineligible model or alias used: %q %v", got, err)
+	}
+	models[1].AccessModes = nil
+	delete(models[1].Capabilities, "capability_code_64")
+	if _, err := pool.VerificationModel("verify-free"); !errors.Is(err, ErrVerificationModelUnavailable) {
+		t.Fatal("verification would run without a token limit")
 	}
 }
 

@@ -6,7 +6,7 @@
       "name": "AIStudio2API Native",
       "description": "Use Google AI Studio with CLIProxyAPI's native login, credential settings, account selection and quota views. No separate dashboard is required. Packages: Windows and Linux (x64 and ARM64).",
       "author": "Akias86",
-      "version": "2.1.3",
+      "version": "2.1.4",
       "repository": "https://github.com/Akias86/cpa-plugin-aistudio2api",
       "license": "MIT",
       "tags": [

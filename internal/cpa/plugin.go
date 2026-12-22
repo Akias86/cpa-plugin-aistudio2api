@@ -29,7 +29,7 @@ type Plugin struct {
 	loginStateMu   sync.Mutex
 	loginSession   *loginSession
 	credentialMu   sync.Mutex
-	hostSessions   map[string][32]byte
+	hostSessions   map[string]hostSession
 	hostAliases    map[string][]pluginapi.ModelAlias
 	serviceStopped atomic.Bool
 	shuttingDown   atomic.Bool
@@ -41,7 +41,7 @@ func NewPlugin(hostCall HostCallFunc) *Plugin {
 		ctx:          ctx,
 		cancel:       cancel,
 		hostCall:     hostCall,
-		hostSessions: make(map[string][32]byte),
+		hostSessions: make(map[string]hostSession),
 	}
 }
 

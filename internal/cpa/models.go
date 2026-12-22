@@ -108,7 +108,8 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 	if rawModels == nil {
 		return nil
 	}
-	rawModels = filterVisibleModels(rawModels, p.assistantModelsEnabled(), p.hiddenModelSet())
+	hidden := p.hiddenModelSet()
+	rawModels = filterVisibleModels(rawModels, p.assistantModelsEnabled(), hidden)
 	searchAliases := boolOrDefault(p.Config().SearchModelAliases, true)
 
 	out := make([]pluginapi.ModelInfo, 0, len(rawModels)*2)
@@ -145,27 +146,46 @@ func (p *Plugin) collectCatalogModelsForAccount(accountID string) []pluginapi.Mo
 
 	mappings := p.cachedModelMappings()
 	if len(mappings) > 0 {
+		// The runtime resolves the first mapping even when it shadows a real
+		// model. Only an entitled target can supply metadata for that name.
 		byID := make(map[string]pluginapi.ModelInfo, len(out))
 		for _, item := range out {
 			byID[strings.ToLower(item.ID)] = item
 		}
+		mapped := make(map[string]bool, len(mappings))
+		for _, m := range mappings {
+			mapped[strings.ToLower(m.Alias)] = true
+		}
+		original := out
+		out = out[:0]
+		clear(seen)
+		for _, item := range original {
+			key := strings.ToLower(item.ID)
+			if !mapped[key] && !mapped[strings.TrimSuffix(key, "-search")] {
+				addModel(item)
+			}
+		}
 		for _, m := range mappings {
 			alias := strings.TrimSpace(m.Alias)
+			key := strings.ToLower(alias)
+			if !mapped[key] || hidden[key] {
+				continue
+			}
+			delete(mapped, key)
 			target := strings.TrimPrefix(strings.TrimSpace(m.Model), "models/")
 			if alias == "" || target == "" {
 				continue
 			}
-			if base, ok := byID[strings.ToLower(target)]; ok {
+			baseID, _, err := aistudio.ApplyModelSuffix(target, aistudio.GenerationConfig{})
+			if err != nil {
+				continue
+			}
+			if base, ok := byID[strings.ToLower(baseID)]; ok {
 				aliasInfo := base
 				aliasInfo.ID = alias
 				aliasInfo.Name = "models/" + alias
 				aliasInfo.DisplayName = alias + " -> " + base.DisplayName
 				addModel(aliasInfo)
-			} else {
-				addModel(convertAIStudioModel(aistudio.Model{
-					ID:   "models/" + alias,
-					Name: alias,
-				}))
 			}
 		}
 	}
@@ -228,25 +248,28 @@ func filterVisibleModels(models []aistudio.Model, allowAssistant bool, hidden ma
 func (p *Plugin) collectRawCatalogModels(accountID string) []aistudio.Model {
 	rt, err := p.Runtime()
 	if err != nil {
-		return defaultFallbackModels()
+		return nil
+	}
+	pool := rt.Pool()
+	if pool == nil {
+		return nil
 	}
 	if accountID != "" {
 		ctx, cancel := context.WithTimeout(p.pluginCtx(), catalogSyncWait)
 		defer cancel()
-		pool := rt.Pool()
-		catalog, enabled := pool.WaitAccountModels(ctx, accountID)
-		if !enabled {
-			return nil
-		}
-		if len(catalog) > 0 {
-			if pool.BuildEnabled() {
-				return mergeRawModels(catalog, rt.CachedModels())
+		catalog, needsSync := pool.WaitAccountModels(ctx, accountID)
+		if needsSync {
+			// Startup can race registration. Obtain this account's own metadata
+			// within the remaining wait budget instead of advertising defaults.
+			if err := rt.RefreshQuotaCatalog(ctx, pool, accountID); err != nil {
+				return nil
 			}
-			return catalog
+			catalog, _ = pool.WaitAccountModels(ctx, accountID)
 		}
+		return catalog
 	}
-	// The admin snapshot may still predate the most recent account sync.
-	if models := rt.CachedModels(); len(models) > 0 {
+	// The bootstrap list is never evidence of an account's permissions.
+	if models, enabled := pool.CallableModels(); enabled {
 		return models
 	}
 	return defaultFallbackModels()
@@ -525,30 +548,4 @@ func cleanAIStudioDescription(id, rawDesc string) string {
 		}
 		return "Google AI Studio model " + cleanID
 	}
-}
-
-func mergeRawModels(primary, secondary []aistudio.Model) []aistudio.Model {
-	seen := make(map[string]struct{}, len(primary)+len(secondary))
-	out := make([]aistudio.Model, 0, len(primary)+len(secondary))
-	for _, m := range primary {
-		id := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(m.ID), "models/"))
-		if id == "" {
-			continue
-		}
-		if _, ok := seen[id]; !ok {
-			seen[id] = struct{}{}
-			out = append(out, m)
-		}
-	}
-	for _, m := range secondary {
-		id := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(m.ID), "models/"))
-		if id == "" {
-			continue
-		}
-		if _, ok := seen[id]; !ok {
-			seen[id] = struct{}{}
-			out = append(out, m)
-		}
-	}
-	return out
 }

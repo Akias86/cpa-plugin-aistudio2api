@@ -293,7 +293,16 @@ func TestExcludedModelsAndAliasPreservation(t *testing.T) {
 		t.Fatalf("expected StorageJSON to preserve excluded_models and model_aliases, got %s", string(parsed.Auth.StorageJSON))
 	}
 
-	// Plugin aliases enter the host catalog and must go through host routing.
+	// A configured alias is registered only when the target is entitled.
+	rt, err := p.Runtime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Pool().SetCatalog("test@example.com", aistudio.BenefitTierPro, []aistudio.Model{
+		{ID: "gemini-3.1-pro-preview", Methods: []string{"generateContent"}, AccessModes: []int64{1, 3}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	catalog, err := p.HandleMethod(pluginabi.MethodModelStatic, nil)
 	encoded, _ := json.Marshal(catalog)
 	if err != nil || !strings.Contains(string(encoded), "my-custom-pro") {
@@ -845,7 +854,7 @@ func TestAuthRequiredParseSkipsStaleCookiesAndRecoversOnNewCookies(t *testing.T)
 	}()
 
 	regReq, _ := json.Marshal(map[string]any{
-		"config_yaml":    []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: true\n"),
+		"config_yaml":    []byte("data_dir: \"" + filepath.ToSlash(tmpDir) + "\"\nwaa_backend: spidermonkey\nauto_start: false\n"),
 		"schema_version": pluginabi.SchemaVersion,
 	})
 	if _, err := p.HandleMethod(pluginabi.MethodPluginRegister, regReq); err != nil {
@@ -915,6 +924,9 @@ func TestAuthRequiredParseSkipsStaleCookiesAndRecoversOnNewCookies(t *testing.T)
 	if res.(pluginapi.AuthParseResponse).Auth.NextRefreshAfter.After(time.Now()) {
 		t.Fatal("known authentication failure postponed until next periodic check")
 	}
+	rt.Pool().SetSessionCheck(func(context.Context, *aistudio.Account) error {
+		return &aistudio.RPCError{StatusCode: http.StatusUnauthorized}
+	})
 	refreshReq, _ := json.Marshal(pluginapi.AuthRefreshRequest{
 		AuthID:     "aistudio2api-user@example.com.json",
 		Attributes: map[string]string{"account_id": "user@example.com"},

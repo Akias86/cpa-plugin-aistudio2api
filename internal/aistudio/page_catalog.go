@@ -36,27 +36,42 @@ func (c *Client) ApplyPageCatalog(ctx context.Context, accountID string, page ca
 	if err := c.acceptTerms(ctx, accountID, page.Logging); err != nil {
 		return BenefitTierFree, nil, err
 	}
-	tier, err := decodeBenefitTier(page.Tier)
+	tier, catalog, err := decodePageCatalog(page)
 	if err != nil {
 		return BenefitTierFree, nil, err
 	}
+	c.installPageCatalog(accountID, tier, catalog, page)
+	return tier, catalog.models, nil
+}
+
+func decodePageCatalog(page camoufoxnative.PageCatalog) (BenefitTier, modelCatalog, error) {
+	if len(page.Tier) == 0 || len(page.Models) == 0 {
+		return BenefitTierFree, modelCatalog{}, errors.New("未取得 GetAiStudioBenefitTier 或 ListModels 响应")
+	}
+	tier, err := decodeBenefitTier(page.Tier)
+	if err != nil {
+		return BenefitTierFree, modelCatalog{}, err
+	}
 	raw, err := io.ReadAll(newSparseJSONReader(bytes.NewReader(page.Models)))
 	if err != nil {
-		return BenefitTierFree, nil, fmt.Errorf("读取 ListModels: %w", err)
+		return BenefitTierFree, modelCatalog{}, fmt.Errorf("读取 ListModels: %w", err)
 	}
 	if source := withInteractionModels(raw, page.InteractionModels, page.InteractionBackground); source != nil {
 		raw = source
 	}
 	catalog, err := parseModelCatalogBytes(raw, true)
 	if err != nil {
-		return BenefitTierFree, nil, err
+		return BenefitTierFree, modelCatalog{}, err
 	}
 	catalog.bundle = page.Bundle
 	catalog.defaultModel = strings.TrimPrefix(strings.TrimSpace(page.DefaultModel), "models/")
+	return tier, catalog, nil
+}
+
+func (c *Client) installPageCatalog(accountID string, tier BenefitTier, catalog modelCatalog, page camoufoxnative.PageCatalog) {
 	c.setBenefitTier(accountID, tier)
 	c.setModelCatalog(accountID, catalog)
 	c.assistants.setBuildAgencyFlag(accountID, page.BuildAgency)
-	return tier, catalog.models, nil
 }
 
 // withInteractionModels 为 ListModels 中缺 field 79（0-based 78）且在 names 内的模型补 InteractionConfig

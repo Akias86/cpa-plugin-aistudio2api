@@ -24,7 +24,7 @@
 ---
 ## Key Features
 
-Native 2.1.3 incorporates [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) via the [original plugin v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0), including shared engines, session renewal, reduced attachment memory usage, Nano Banana 3 and transcription support. Availability depends on each account's catalog and CPA's public routes. Internal Live WebSocket and transcription handlers do not automatically add endpoints to CPA.
+Native 2.1.4 incorporates [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) via the [original plugin v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0), including shared engines, session renewal, reduced attachment memory usage, Nano Banana 3 and transcription support. Availability depends on each account's catalog and CPA's public routes. Internal Live WebSocket and transcription handlers do not automatically add endpoints to CPA.
 
 - **In-Process SpiderMonkey BotGuard WAA Engine**: Statically links the Firefox 159 SpiderMonkey C++ engine directly into the plugin shared library (`.dylib` / `.so` / `.dll`), executing Google BotGuard WAA bytecode and generating fresh proofs in milliseconds inside the CLIProxyAPI process—no Python, Node.js, Playwright, or headless browser required.
 - **Full Playground + Build Channel Support**:
@@ -151,18 +151,22 @@ plugins:
 
 ### When a new model is missing
 
-CPA registers models when it loads credentials. After sign-in, import or account activation, the plugin waits up to 10 seconds for that account’s catalog to sync. If the wait times out, discovery uses the available cache while syncing continues. The built-in list is a fallback when no catalog is available.
+When CPA loads a credential, the plugin registers models that match that account’s plan, access requirements, methods and enabled channels. Free accounts exclude paid models. Pro accounts exclude Ultra-only models. Models requiring a paid API key are excluded for every account. Search and custom aliases inherit the target model’s eligibility.
 
-Restart the CPA core once and check `/v1/models` for the new ID, such as `gemini-helium`. If it is still missing, check the catalog sync logs, `hide_models`, credential exclusions, prefixes and aliases. **Refresh quota** only checks the session. You can leave the account cache and hidden-model discovery settings untouched.
+After sign-in, import or account activation, the plugin waits up to 10 seconds for that account’s catalog to sync. On timeout it uses only that account’s cache. The list may be empty until the first successful sync.
+
+After a plan change or model launch, select **Refresh quota** and check the credential’s model list. CPA caches registrations. If the list is stale, restart the CPA core once to register the credentials again. The combined `/v1/models` list can include models available to other accounts. Also check `hide_models`, credential exclusions, prefixes and aliases.
 
 ### Quota and sign-in status
 
-Refreshing quota checks the selected account's signing cookies and verifies the login through the AI Studio page and `GetLoggingContext`. This check makes no generation requests. The plugin reports disabled accounts and known expired or restricted sessions immediately.
+**Refresh quota** checks the selected account’s signing cookies and login through the AI Studio page and `GetLoggingContext`. It reads `GetAiStudioBenefitTier` and `ListModels` to update the plan and Playground permissions without calling a model. Build-only models use the latest synced Build catalog. An incomplete response keeps the last complete cache and displays a refresh warning. If login succeeds but verification is pending, the plugin reports zero available models and keeps ordinary requests blocked.
 
-- When credentials load, the plugin asks the host to recheck known expired or restricted accounts immediately. It requests a 30-minute refresh interval by default for other enabled credentials. The host controls the actual schedule. Use **Refresh quota** for an immediate check.
-- For an **expired session**, sign in again to the same account through the host's OAuth login. If the list still shows an old error, use **Refresh credentials** and then **Refresh quota**. For restrictions or verification requirements, follow Google's instructions. The plugin preserves the account's enabled setting.
+- If Google requires verification, open the [AI Studio verification page](https://aistudio.google.com/verify-account) with the affected account. Once verified, use **Refresh credentials**, then **Refresh quota**. You can keep the existing login and cache.
+- While the service is running, manual and scheduled credential refreshes send a single `Hi` to `gemma-4-26b-a4b-it` only for accounts flagged for verification. The one-token output limit keeps usage small. Only a successful response clears the restriction. The plugin never substitutes another model. When the service is stopped, it only checks the login.
+- On initial load, the plugin requests an immediate recheck for known expired or restricted accounts. Enabled credentials default to a 30-minute refresh interval. The host controls the actual schedule.
+- For **expired sessions**, refresh credentials first. If the login still fails, sign in to the same account through the host's OAuth login. The plugin preserves the account's enabled setting.
 - CLIProxyAPI 8.1.27 can display `token expired` after a credential refresh fails because of an account restriction, network issue or proxy error. Check **Refresh quota** for the specific reason. Retry later for timeouts or rate limits.
-- The current session interface provides no exact remaining balance. The view shows the last synced tier, catalog size and number of supported models outside cooldown, before the host applies exclusions and aliases. A verified login can still encounter limits on individual requests.
+- The session interface provides no exact remaining balance. Counts cover eligible base models and the subset outside cooldown, including models that need special endpoints. Aliases add no extra entries. CPA may apply further exclusions. Individual requests can still hit limits.
 - Cooldown bars show local scheduling restrictions and estimated recovery times. A model appears only when all supported channels are cooling down. **Reset cooldown** only clears local records. It cannot restore Google quota or renew an expired login.
 
 ### Headless import

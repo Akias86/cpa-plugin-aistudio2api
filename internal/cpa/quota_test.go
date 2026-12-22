@@ -21,6 +21,85 @@ import (
 
 const quotaID = "quota@example.com"
 
+func quotaPage(t *testing.T, tier string) camoufoxnative.PageCatalog {
+	t.Helper()
+	var rows [][]any
+	for i, id := range []string{"basic", "pro", "ultra", "paid-key", "no-method"} {
+		row := make([]any, 83)
+		row[0], row[3], row[5], row[6] = "models/"+id, id, 1024, 256
+		if i < 4 {
+			row[7] = []string{"generateContent"}
+		}
+		if i > 0 && i < 4 {
+			row[77], row[82] = 2, [][]int{nil, {1, 3}, {1, 4}, {1}}[i]
+		}
+		rows = append(rows, row)
+	}
+	raw, _ := json.Marshal([]any{rows})
+	return camoufoxnative.PageCatalog{Logging: []byte(`[1,"B"]`), Tier: []byte(tier), Models: raw}
+}
+
+func TestQuotaRefreshesTierAndCatalogTogether(t *testing.T) {
+	p, pool := newQuotaPlugin(t)
+	var page camoufoxnative.PageCatalog
+	pool.SetSessionProbe(func(ctx context.Context, acc *aistudio.Account, dst *camoufoxnative.PageCatalog) error {
+		if dst == nil || acc.ID != quotaID || acc.Config.Proxy != "http://127.0.0.1:1" {
+			t.Error("incorrect catalog probe")
+			return context.Canceled
+		}
+		*dst = page
+		return nil
+	})
+	for _, tc := range []struct {
+		tier, name string
+		want       []string
+	}{
+		{"[]", "Free", []string{"basic"}},
+		{"[1]", "Pro", []string{"basic", "pro"}},
+		{"[2]", "Ultra", []string{"basic", "pro", "ultra"}},
+		{"[3]", "Plus", []string{"basic"}},
+		{"[0]", "Free", []string{"basic"}},
+	} {
+		page = quotaPage(t, tc.tier)
+		got := fetchQuota(t, p)
+		if got.Subscription.TierName != tc.name || len(got.Summary) != 2 || got.Summary[0].Value != float64(len(tc.want)) || got.Summary[1].Value != float64(len(tc.want)) {
+			t.Fatalf("tier %s: got %+v, metrics %+v", tc.tier, got.Subscription, got.Summary)
+		}
+		requireModels(t, p, quotaID, tc.want...)
+	}
+	for _, bad := range []camoufoxnative.PageCatalog{
+		quotaPage(t, "[99]"), {Logging: []byte("[1]"), Tier: []byte("[2]")}, {Logging: []byte("[1]"), Tier: []byte("[2]"), Models: []byte("invalid")},
+	} {
+		page = bad
+		got := fetchQuota(t, p)
+		if got.Subscription.TierName != "Free" || !strings.Contains(got.Summary[0].Label, "缓存") {
+			t.Fatalf("partial response replaced the last valid catalog or looked fresh: %+v", got)
+		}
+		requireModels(t, p, quotaID, "basic")
+	}
+	page = quotaPage(t, "[1]")
+	if err := pool.MarkRestricted(quotaID, &camoufoxnative.AccessDenial{Err: camoufoxnative.ErrAccountVerification, URL: camoufoxnative.AccountVerificationURL}); err != nil {
+		t.Fatal(err)
+	}
+	got := fetchQuota(t, p)
+	if got.Subscription.TierName != "Pro" || got.Summary[1].Value != 0 || !pool.VerificationRequired(quotaID) {
+		t.Fatalf("a quota sync must not lift a verification restriction: %+v", got)
+	}
+}
+
+func TestQuotaLateResponsePreservesNewerCatalog(t *testing.T) {
+	p, pool := newQuotaPlugin(t)
+	pool.SetSessionProbe(func(ctx context.Context, acc *aistudio.Account, dst *camoufoxnative.PageCatalog) error {
+		*dst = quotaPage(t, "[2]")
+		return pool.SetCatalog(quotaID, aistudio.BenefitTierFree, []aistudio.Model{{ID: "newer", Methods: []string{"generateContent"}}})
+	})
+	got := fetchQuota(t, p)
+	if got.Subscription.TierName != "Free" {
+		t.Fatalf("stale tier %+v", got.Subscription)
+	}
+	requireModels(t, p, quotaID, "newer")
+}
+
 func newQuotaPlugin(t *testing.T) (*cpa.Plugin, *aistudio.AccountPool) {
 	t.Helper()
 	dir := t.TempDir()
@@ -90,8 +169,16 @@ func TestQuotaAndRefreshRevalidateSession(t *testing.T) {
 				}
 			}
 			cfg, _, state, _ := pool.CredentialSnapshot(quotaID)
-			if checks != 1 || state != aistudio.AccountAuthRequired || !cfg.Enabled {
+			if checks != 3 || state != aistudio.AccountAuthRequired || !cfg.Enabled {
 				t.Fatalf("checks=%d state=%s enabled=%v", checks, state, cfg.Enabled)
+			}
+			// The previous denial must not prevent a fresh check of the same login.
+			pool.SetSessionCheck(func(context.Context, *aistudio.Account) error { return nil })
+			if _, err := p.HandleMethod(method, payload); err != nil {
+				t.Fatalf("retry after a successful login check: %v", err)
+			}
+			if _, _, state, _ := pool.CredentialSnapshot(quotaID); state != aistudio.AccountReady {
+				t.Fatalf("new login check left account in %s", state)
 			}
 		})
 	}
@@ -196,6 +283,9 @@ func TestQuotaExpiredFileWithNoLocalAccount(t *testing.T) {
 
 func TestQuotaAndExecutionAgreeOnBlockedCredential(t *testing.T) {
 	p, pool := newQuotaPlugin(t)
+	pool.SetSessionCheck(func(context.Context, *aistudio.Account) error {
+		return camoufoxnative.ErrAuthenticationRequired
+	})
 	quota, _ := json.Marshal(pluginapi.QuotaFetchRequest{Attributes: map[string]string{"account_id": quotaID}})
 	execute, _ := json.Marshal(pluginapi.ExecutorRequest{AuthAttributes: map[string]string{"account_id": quotaID}})
 	check := func(code string, status int) {
@@ -212,11 +302,82 @@ func TestQuotaAndExecutionAgreeOnBlockedCredential(t *testing.T) {
 	if err := pool.MarkRestricted(quotaID, &camoufoxnative.AccessDenial{Err: camoufoxnative.ErrServiceRestricted}); err != nil {
 		t.Fatal(err)
 	}
+	pool.SetSessionProbe(func(_ context.Context, _ *aistudio.Account, dst *camoufoxnative.PageCatalog) error {
+		*dst = quotaPage(t, "[]")
+		return nil
+	})
 	check("account_restricted", 403)
 	if _, err := pool.SetEnabled(quotaID, false); err != nil {
 		t.Fatal(err)
 	}
 	check("credential_disabled", 403)
+}
+
+func TestVerificationPendingIsNotAnExpiredLogin(t *testing.T) {
+	p, pool := newQuotaPlugin(t)
+	if err := pool.SetCatalog(quotaID, aistudio.BenefitTierFree, []aistudio.Model{
+		{ID: "models/chat", Methods: []string{"generateContent"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	denial := &camoufoxnative.AccessDenial{Err: camoufoxnative.ErrAccountVerification, URL: camoufoxnative.AccountVerificationURL}
+	if err := pool.MarkRestricted(quotaID, denial); err != nil {
+		t.Fatal(err)
+	}
+	// A successful login check cannot prove that Google now permits generation.
+	var checks int
+	pool.SetSessionCheck(func(_ context.Context, acc *aistudio.Account) error {
+		checks++
+		if acc.ID != quotaID {
+			t.Error("checked the wrong account")
+		}
+		return nil
+	})
+	payload := []byte(`{"attributes":{"account_id":"quota@example.com"}}`)
+	refreshed, err := p.HandleMethod(pluginabi.MethodAuthRefresh, payload)
+	if err != nil {
+		t.Fatalf("verified login reported to CPA as a refresh failure: %v", err)
+	}
+	auth := refreshed.(pluginapi.AuthRefreshResponse).Auth
+	if auth.Disabled || !auth.NextRefreshAfter.After(time.Now()) || len(auth.StorageJSON) == 0 {
+		t.Fatal("refresh lost the enabled credential or its next scheduled check")
+	}
+	parse, _ := json.Marshal(pluginapi.AuthParseRequest{FileName: auth.FileName, RawJSON: auth.StorageJSON})
+	parsed, err := p.HandleMethod(pluginabi.MethodAuthParse, parse)
+	if err != nil || parsed.(pluginapi.AuthParseResponse).Auth.NextRefreshAfter.Before(auth.NextRefreshAfter) {
+		t.Fatalf("saving a pending verification scheduled another immediate probe: %v", err)
+	}
+	quota := fetchQuota(t, p)
+	if quota.Subscription == nil || !strings.Contains(quota.Subscription.Plan, "验证") ||
+		len(quota.Summary) != 2 || quota.Summary[1].Value != 0 || !strings.Contains(quota.Summary[1].Label, aistudio.VerificationModelID) {
+		t.Fatalf("quota must identify the verification requirement: %+v", quota)
+	}
+	if checks != 2 || !pool.VerificationRequired(quotaID) {
+		t.Fatalf("checks=%d, login checks must preserve verification", checks)
+	}
+	execute, _ := json.Marshal(pluginapi.ExecutorRequest{AuthAttributes: map[string]string{"account_id": quotaID}})
+	_, err = p.HandleMethod(pluginabi.MethodExecutorExecute, execute)
+	rpcErr := requireCredentialError(t, err, "verification_required", 403)
+	if !strings.Contains(rpcErr.Message, camoufoxnative.AccountVerificationURL) {
+		t.Fatal("missing verification link")
+	}
+}
+
+func TestFailedRecheckKeepsBlockAndReportsCurrentError(t *testing.T) {
+	p, pool := newQuotaPlugin(t)
+	if err := pool.MarkAuthRequired(quotaID, "old failure"); err != nil {
+		t.Fatal(err)
+	}
+	pool.SetSessionCheck(func(context.Context, *aistudio.Account) error { return context.DeadlineExceeded })
+	for _, method := range []string{pluginabi.MethodQuotaFetch, pluginabi.MethodAuthRefresh} {
+		_, err := p.HandleMethod(method, []byte(`{"attributes":{"account_id":"quota@example.com"}}`))
+		if !requireCredentialError(t, err, "session_check_failed", 503).Retryable {
+			t.Fatal("a timeout must be retryable")
+		}
+	}
+	if _, _, state, _ := pool.CredentialSnapshot(quotaID); state != aistudio.AccountAuthRequired {
+		t.Fatalf("timeout cleared an existing block: %s", state)
+	}
 }
 
 func TestQuotaDisabledSources(t *testing.T) {
