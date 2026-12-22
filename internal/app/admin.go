@@ -41,7 +41,9 @@ type runtimeAdmin struct {
 	proxies     *aistudio.ProxyPool
 	globalProxy string
 
-	transitionMu sync.Mutex
+	transitionMu      sync.Mutex
+	transitionsClosed bool
+	transitionWG      sync.WaitGroup
 	// transitions 是各账户进行中的后台收尾：启停收尾与添加、导入、登录后的目录同步
 	transitions map[string]*accountTransition
 	// accountCommit 返回提交账户新增、导入与登录结果所用的管理接口与结束提交的函数，结束前生成服务不换代
@@ -649,16 +651,23 @@ func (admin *runtimeAdmin) setAccountEnabled(accountID string, enabled bool) (ap
 
 // startTransition 把账户的后台收尾阶段设为 stage 并推送状态，在生命周期内后台运行 run，结束后清除阶段并再次推送；调用方先以 cancelTransition 结束该账户进行中的收尾
 func (admin *runtimeAdmin) startTransition(accountID string, stage aistudio.AccountTransition, run func(context.Context)) {
+	admin.transitionMu.Lock()
+	if admin.transitionsClosed || admin.lifecycle.Err() != nil {
+		admin.transitionMu.Unlock()
+		return
+	}
 	admin.pool.SetTransition(accountID, stage, "")
 	ctx, cancel := context.WithCancel(admin.lifecycle)
 	transition := &accountTransition{cancel: cancel, done: make(chan struct{})}
-	admin.transitionMu.Lock()
 	if admin.transitions == nil {
 		admin.transitions = make(map[string]*accountTransition)
 	}
 	admin.transitions[accountID] = transition
+	admin.transitionWG.Add(1)
 	admin.transitionMu.Unlock()
+	admin.publishRuntimeSnapshot(admin.lifecycle)
 	go func() {
+		defer admin.transitionWG.Done()
 		defer close(transition.done)
 		defer cancel()
 		run(ctx)
@@ -670,7 +679,14 @@ func (admin *runtimeAdmin) startTransition(accountID string, stage aistudio.Acco
 		admin.transitionMu.Unlock()
 		admin.publishRuntimeSnapshot(admin.lifecycle)
 	}()
-	admin.publishRuntimeSnapshot(admin.lifecycle)
+}
+
+// waitForTransitions 在生命周期取消后停止接收新任务，等到已移出 transitions 的任务也推送完最后一份快照。
+func (admin *runtimeAdmin) waitForTransitions() {
+	admin.transitionMu.Lock()
+	admin.transitionsClosed = true
+	admin.transitionMu.Unlock()
+	admin.transitionWG.Wait()
 }
 
 // finishDisable 等账户在途请求结束后关闭 Worker 并刷新目录

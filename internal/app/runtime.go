@@ -148,6 +148,7 @@ func newRuntime(
 	requests.logStage("service", "INFO", api.LogStage{Name: "运行时装配", State: "completed"}, "协议运行时就绪", "accounts", len(accounts), "duration", time.Since(startedAt))
 	closeRuntime := func() error {
 		stopProbe()
+		admin.waitForTransitions()
 		err := workers.Close()
 		transport.CloseIdleConnections()
 		return err
