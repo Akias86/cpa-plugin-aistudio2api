@@ -2,12 +2,15 @@ package cpa
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -50,9 +53,10 @@ func (p *Plugin) handleAuthIdentifier() (any, error) {
 
 // Keep the entire CPA document, including fields unknown to this plugin.
 type credential struct {
-	id     string
-	fields map[string]any
-	state  *aistudio.StorageState
+	id         string
+	fields     map[string]any
+	state      *aistudio.StorageState
+	sourcePath string // Supplied by auth.parse, never taken from the credential JSON.
 }
 
 func (c credential) text(key string) string {
@@ -240,6 +244,10 @@ func (p *Plugin) handleAuthParse(raw []byte) (any, error) {
 	if c.id == "" && strings.Contains(name, "@") {
 		c.id = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSuffix(name, ".json"), "aistudio2api-"), "aistudio-")
 	}
+	c.sourcePath = req.Path
+	if c.sourcePath == "" && req.Host.AuthDir != "" && req.FileName != "" {
+		c.sourcePath = filepath.Join(req.Host.AuthDir, req.FileName)
+	}
 	rt, err := p.Runtime()
 	if err != nil {
 		return nil, err
@@ -302,13 +310,23 @@ func (p *Plugin) applyCredential(ctx context.Context, rt *app.PluginRuntime, c *
 	wasEnabled := found && cfg.Enabled
 	// A settings-only edit can still carry the pre-renewal session until CPA persists auth.refresh.
 	var hostKey [sha256.Size]byte
+	replace := !found || authUser != cfg.AuthUser
 	if c.state != nil {
 		hostKey = sessionKey(*c.state)
+		if !replace {
+			if p.matchesSession(c.id, hostKey, cached) {
+				replace = !cached.HasValidSigningCookies(time.Now()) && !c.expired() && hostKey == sessionKey(cached)
+			} else {
+				// On restart the worker may have renewed this login since CPA last saved it.
+				_, seen := p.hostSessions[c.id]
+				replace = seen || !c.hasNewerRuntimeSession(rt.Pool(), cached)
+			}
+		}
 	}
-	if c.state != nil && (!found || authUser != cfg.AuthUser || !p.matchesSession(c.id, hostKey, cached) ||
-		(!cached.HasValidSigningCookies(time.Now()) && !c.expired() && hostKey == sessionKey(cached))) {
+	if c.state != nil && replace {
 		acc, err := rt.Admin.ImportAccountState(ctx, api.AccountStateInput{
-			Label: c.id, Proxy: proxy, Note: note, Locale: locale, Timezone: timezone, AuthUser: authUser, StorageState: *c.state,
+			Label: c.id, Proxy: proxy, Note: note, AuthUser: authUser, StorageState: *c.state,
+			Locale: cmp.Or(locale, cfg.Locale), Timezone: cmp.Or(timezone, cfg.Timezone),
 		})
 		if err != nil {
 			return err
@@ -422,8 +440,32 @@ func (p *Plugin) matchesSession(id string, key [sha256.Size]byte, current aistud
 	return key != [sha256.Size]byte{} && (key == p.hostSessions[id].key || key == sessionKey(current))
 }
 
-// Track only a digest, not a second copy of the host's signing cookies.
+// File times only break a tie between two rotations of the same login when
+// there is no in-memory history yet. A different login always takes effect.
+func (c credential) hasNewerRuntimeSession(pool *aistudio.AccountPool, cached aistudio.StorageState) bool {
+	if c.sourcePath == "" || !cached.HasValidSigningCookies(time.Now()) ||
+		loginCookieKey(*c.state, false) != loginCookieKey(cached, false) {
+		return false
+	}
+	account, err := pool.Account(c.id)
+	if err != nil {
+		return false
+	}
+	host, err := os.Stat(c.sourcePath)
+	if err != nil || !host.Mode().IsRegular() {
+		return false
+	}
+	local, err := os.Stat(account.StoragePath)
+	return err == nil && local.ModTime().After(host.ModTime())
+}
+
+// Include the short-lived cookies so a fresh browser export replaces stale
+// runtime state even if Google kept the same SID and signing cookies.
 func sessionKey(state aistudio.StorageState) [sha256.Size]byte {
+	return loginCookieKey(state, true)
+}
+
+func loginCookieKey(state aistudio.StorageState, includeRotation bool) [sha256.Size]byte {
 	var values []string
 	for _, name := range []string{"SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID", "__Secure-1PSID", "__Secure-3PSID", "SID"} {
 		v, _ := state.CookieValue(name, "https://aistudio.google.com", time.Time{})
@@ -435,6 +477,12 @@ func sessionKey(state aistudio.StorageState) [sha256.Size]byte {
 	for _, name := range []string{"LSID", "__Host-1PLSID"} {
 		v, _ := state.CookieValue(name, "https://accounts.google.com/", time.Time{})
 		values = append(values, v)
+	}
+	if includeRotation {
+		for _, name := range []string{"__Secure-1PSIDTS", "__Secure-3PSIDTS", "__Secure-1PSIDRTS", "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC"} {
+			v, _ := state.CookieValue(name, "https://aistudio.google.com/", time.Time{})
+			values = append(values, v)
+		}
 	}
 	data, _ := json.Marshal(values)
 	return sha256.Sum256(data)

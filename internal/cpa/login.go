@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
+	"github.com/Mag1cFall/AIStudio2API/internal/chromeauth"
 	"github.com/Mag1cFall/AIStudio2API/internal/pluginapi"
 	"github.com/google/uuid"
 )
@@ -22,38 +22,50 @@ const loginResourcePath = "/v0/resource/plugins/" + PluginID + "/login"
 const loginInstructions = "请在插件自动启动的独立浏览器窗口中完成登录，然后返回宿主。"
 
 // EasyCLIProxyAPI skips its own browser launch for plugin resource URLs.
-func loginResourceURL(base string) string {
+func loginResourceURL(base, path string) string {
 	u, err := url.Parse(strings.TrimSpace(base))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return "http://127.0.0.1:8317" + loginResourcePath
+		return "http://127.0.0.1:8317" + path
 	}
-	return u.Scheme + "://" + u.Host + loginResourcePath
-}
-
-func handleLoginResource(raw []byte) (any, error) {
-	var req pluginapi.ManagementRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		return nil, err
-	}
-	if req.Method != http.MethodGet || req.Path != loginResourcePath {
-		return pluginapi.ManagementResponse{StatusCode: http.StatusNotFound}, nil
-	}
-	return pluginapi.ManagementResponse{
-		StatusCode: http.StatusOK,
-		Headers:    http.Header{"Content-Type": {"text/plain; charset=utf-8"}},
-		Body:       []byte(loginInstructions),
-	}, nil
+	return u.Scheme + "://" + u.Host + path
 }
 
 type loginSession struct {
-	state   string
-	expires time.Time
-	result  chan loginResult
+	state        string
+	expires      time.Time
+	result       chan loginResult
+	instructions string
+	importer     *cookieImport // Non-nil until the sidebar selection is confirmed.
+	confirmedID  string        // Allow a lost confirmation response to be retried before the poll.
+	expiryTimer  *time.Timer
 }
 
 type loginResult struct {
 	auth pluginapi.AuthData
 	err  error
+}
+
+// Called with loginStateMu held. Drop even a completed credential if CPA stops polling.
+func (p *Plugin) setLoginLocked(s *loginSession) {
+	if old := p.loginSession; old != nil {
+		if old.importer != nil {
+			old.importer.cancel()
+			old.importer = nil
+		}
+		if old.expiryTimer != nil {
+			old.expiryTimer.Stop()
+		}
+	}
+	p.loginSession = s
+	if s != nil {
+		s.expiryTimer = time.AfterFunc(time.Until(s.expires), func() {
+			p.loginStateMu.Lock()
+			defer p.loginStateMu.Unlock()
+			if p.loginSession == s {
+				p.setLoginLocked(nil)
+			}
+		})
+	}
 }
 
 // Return the credential to CPA; never save a second copy to the host auth directory.
@@ -62,11 +74,7 @@ func (p *Plugin) login(ctx context.Context, host pluginapi.HostConfigSummary) (p
 	if err != nil {
 		return pluginapi.AuthData{}, err
 	}
-	proxy := strings.TrimSpace(p.Config().Proxy)
-	if proxy == "" {
-		proxy = strings.TrimSpace(host.ProxyURL)
-	}
-	acc, err := rt.Admin.CreateAccount(ctx, api.AccountCreateInput{Proxy: proxy}, nil)
+	acc, err := rt.Admin.CreateAccount(ctx, api.AccountCreateInput{Proxy: p.loginProxy(host)}, nil)
 	if err != nil {
 		return pluginapi.AuthData{}, err
 	}
@@ -78,13 +86,20 @@ func (p *Plugin) login(ctx context.Context, host pluginapi.HostConfigSummary) (p
 	p.credentialMu.Lock()
 	delete(p.hostSessions, strings.ToLower(acc.ID))
 	p.credentialMu.Unlock()
-	return loginAuthData(host.AuthDir, acc, state)
+	return loginAuthData(host.AuthDir, chromeauth.CookieAccount{Email: acc.ID, BenefitTier: acc.BenefitTier}, state)
 }
 
-// CLI logins replace the whole record, so carry over the matching account's host edits.
-func loginAuthData(dir string, acc api.AdminAccount, state aistudio.StorageState) (pluginapi.AuthData, error) {
-	name := authFileName(acc.ID)
-	c := credential{id: acc.ID, fields: make(map[string]any)}
+func (p *Plugin) loginProxy(host pluginapi.HostConfigSummary) string {
+	if proxy := strings.TrimSpace(p.Config().Proxy); proxy != "" {
+		return proxy
+	}
+	return strings.TrimSpace(host.ProxyURL)
+}
+
+// Logins can replace the whole record, so carry over the matching account's host edits.
+func loginAuthData(dir string, acc chromeauth.CookieAccount, state aistudio.StorageState) (pluginapi.AuthData, error) {
+	name := authFileName(acc.Email)
+	c := credential{id: acc.Email, fields: make(map[string]any)}
 	if dir != "" {
 		f, err := os.OpenInRoot(dir, name)
 		if err == nil {
@@ -97,7 +112,7 @@ func loginAuthData(dir string, acc api.AdminAccount, state aistudio.StorageState
 			if err != nil {
 				return pluginapi.AuthData{}, err
 			}
-			if !isAIStudioProvider(c.text("type")) || !strings.EqualFold(c.id, acc.ID) {
+			if !isAIStudioProvider(c.text("type")) || !strings.EqualFold(c.id, acc.Email) {
 				return pluginapi.AuthData{}, fmt.Errorf("existing credential %q belongs to another account", name)
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -105,10 +120,31 @@ func loginAuthData(dir string, acc api.AdminAccount, state aistudio.StorageState
 		}
 	}
 	c.state = &state
-	c.fields["tier"] = acc.BenefitTier
-	c.fields["auth_user"] = 0
+	if acc.BenefitTier != "" {
+		c.fields["tier"] = acc.BenefitTier
+	}
+	c.fields["auth_user"] = acc.AuthUser
 	delete(c.fields, "state")
-	return c.authData(name, nil)
+	_, hadState := c.fields["storage_state"]
+	_, hadCookies := c.fields["cookies"]
+	_, hadHeader := c.fields["cookie_header"]
+	auth, err := c.authData(name, nil)
+	if err != nil {
+		return pluginapi.AuthData{}, err
+	}
+	// CPA merges missing metadata from the previous file *over* StorageJSON
+	// when saving a login. Override only keys already in that file, and only
+	// for the handoff to CPA. Parse and refresh keep sessions out of metadata.
+	if hadState {
+		auth.Metadata["storage_state"] = c.state
+	}
+	if hadCookies {
+		auth.Metadata["cookies"] = nil
+	}
+	if hadHeader {
+		auth.Metadata["cookie_header"] = nil
+	}
+	return auth, nil
 }
 
 func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
@@ -116,16 +152,33 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	if chrome, _ := aistudio.FindLocalChromeBinary(); os.Getenv("AISTUDIO2API_NO_AUTO_BROWSER") != "" || chrome == "" {
-		return nil, fmt.Errorf("本机浏览器登录不可用，请在宿主凭证管理中导入 AIStudio2API 凭证 JSON")
-	}
 	p.loginStateMu.Lock()
 	defer p.loginStateMu.Unlock()
-	if p.loginSession != nil && time.Now().Before(p.loginSession.expires) {
+	if p.shuttingDown.Load() {
+		return nil, fmt.Errorf("plugin is shutting down")
+	}
+	// A closed sidebar may leave an unconfirmed import. Never replace a result awaiting CPA.
+	if active := p.loginSession; active != nil && active.importer == nil && time.Now().Before(active.expires) {
 		return nil, fmt.Errorf("AI Studio 登录进行中，请先完成当前登录")
 	}
-	s := &loginSession{state: uuid.NewString(), expires: time.Now().Add(10 * time.Minute), result: make(chan loginResult, 1)}
-	p.loginSession = s
+	s := &loginSession{
+		state: uuid.NewString(), expires: time.Now().Add(10 * time.Minute),
+		result: make(chan loginResult, 1), instructions: loginInstructions,
+	}
+	if req.Metadata["aistudio2api_import"] == "cookie" {
+		ctx, cancel := context.WithCancel(p.pluginCtx())
+		s.importer = &cookieImport{ctx: ctx, cancel: cancel, authDir: req.Host.AuthDir, proxy: p.loginProxy(req.Host)}
+		s.instructions = "请在「AI Studio 账号导入」中核对邮箱并确认添加。"
+		p.setLoginLocked(s)
+		return pluginapi.AuthLoginStartResponse{
+			Provider: ProviderID, URL: loginResourceURL(req.BaseURL, importResourcePath), State: s.state, ExpiresAt: s.expires,
+			Metadata: map[string]any{"instructions": s.instructions},
+		}, nil
+	}
+	if chrome, _ := aistudio.FindLocalChromeBinary(); os.Getenv("AISTUDIO2API_NO_AUTO_BROWSER") != "" || chrome == "" {
+		return nil, fmt.Errorf("本机浏览器登录不可用，请使用插件侧栏的「AI Studio 账号导入」，或在宿主凭证管理中导入 AIStudio2API 凭证 JSON")
+	}
+	p.setLoginLocked(s)
 	ctx, cancel := context.WithDeadline(p.pluginCtx(), s.expires)
 	go func() {
 		defer cancel()
@@ -138,8 +191,8 @@ func (p *Plugin) handleAuthLoginStart(raw []byte) (any, error) {
 		s.result <- loginResult{auth: auth, err: err}
 	}()
 	return pluginapi.AuthLoginStartResponse{
-		Provider: ProviderID, URL: loginResourceURL(req.BaseURL), State: s.state, ExpiresAt: s.expires,
-		Metadata: map[string]any{"instructions": loginInstructions},
+		Provider: ProviderID, URL: loginResourceURL(req.BaseURL, loginResourcePath), State: s.state, ExpiresAt: s.expires,
+		Metadata: map[string]any{"instructions": s.instructions},
 	}, nil
 }
 
@@ -151,8 +204,8 @@ func (p *Plugin) handleAuthLoginPoll(raw []byte) (any, error) {
 	p.loginStateMu.Lock()
 	defer p.loginStateMu.Unlock()
 	s := p.loginSession
-	if s != nil && time.Now().After(s.expires) {
-		p.loginSession = nil
+	if s != nil && !time.Now().Before(s.expires) {
+		p.setLoginLocked(nil)
 		s = nil
 	}
 	if s == nil || s.state != req.State {
@@ -160,13 +213,13 @@ func (p *Plugin) handleAuthLoginPoll(raw []byte) (any, error) {
 	}
 	select {
 	case result := <-s.result:
-		p.loginSession = nil
+		p.setLoginLocked(nil)
 		if result.err != nil {
 			return pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusError, Message: result.err.Error()}, nil
 		}
 		return pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusSuccess, Auth: result.auth}, nil
 	default:
-		return pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusPending, Message: "等待在本机独立浏览器窗口中登录 AI Studio"}, nil
+		return pluginapi.AuthLoginPollResponse{Status: pluginapi.AuthLoginStatusPending, Message: s.instructions}, nil
 	}
 }
 

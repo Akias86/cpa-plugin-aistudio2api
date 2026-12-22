@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Studio 账号导入</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; color: #192738; background: #f2f5f8; font: 1rem/1.6 system-ui, sans-serif }
+    main { width: min(40rem, 94%); margin: clamp(1rem, 5vh, 4rem) auto; padding: clamp(1rem, 5vw, 2rem);
+      background: white; border: 1px solid #dce3ea; border-radius: 1.25rem; box-shadow: 0 1rem 3rem #1537580b }
+    header, .actions, .row { display: flex; align-items: center; gap: .75rem; flex-wrap: wrap }
+    header { color: #11655b; font-weight: 650 }
+    header span { margin-inline-start: auto; font-weight: 400; font-size: .875rem }
+    h1 { font-size: clamp(1.45rem, 5vw, 1.85rem); line-height: 1.3; margin: 1.75rem 0 .5rem }
+    p { margin: .5rem 0 1.25rem; color: #506174 }
+    small, footer { color: #546579; font-size: .875rem }
+    footer { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid #e2e8ee }
+    label, legend { font-weight: 600 }
+    button, textarea, input { font: inherit; accent-color: #08665b }
+    :focus-visible { outline: 3px solid #1768be; outline-offset: 3px }
+    textarea { display: block; width: 100%; margin: .45rem 0 1rem; padding: .8rem; resize: vertical;
+      border: 1px solid #788695; border-radius: .6rem; -webkit-text-security: disc }
+    textarea::placeholder { color: #637083; -webkit-text-security: none }
+    textarea:disabled { background: #eef2f5 }
+    textarea:is(:user-invalid, [aria-invalid="true"]) { border-color: #ad291c }
+    .row { justify-content: space-between; gap: .15rem .5rem }
+    input[type=file] { width: 100%; margin-top: .45rem; color: #44566b }
+    input::file-selector-button, button { min-height: 3rem; padding: .55rem 1rem; font: inherit; font-weight: 600;
+      color: #264255; background: #edf2f6; border: 0; border-radius: .6rem; cursor: pointer }
+    input::file-selector-button { margin-inline-end: .75rem }
+    button[type=submit] { color: white; background: #08665b }
+    button:hover, input::file-selector-button:hover { filter: brightness(.93) }
+    button:disabled { cursor: wait; opacity: .7 }
+    .actions { margin-top: 1.5rem }
+    #again { margin-top: 1.25rem; color: white; background: #08665b }
+    fieldset { border: 0; padding: 0; margin: 0; min-width: 0 }
+    legend { padding: 0 }
+    #choices label { display: flex; align-items: center; gap: .6rem; min-height: 3.5rem;
+      padding: .65rem; margin-top: .65rem; border: 1px solid #afbcca; border-radius: .6rem; cursor: pointer; overflow-wrap: anywhere }
+    #choices label:has(:checked) { border-color: #08665b; background: #edfaf6 }
+    input[type=radio] { flex: none; width: 1.1rem; height: 1.1rem }
+    #message { margin-bottom: 0; overflow-wrap: anywhere }
+    #message:empty { margin: 0 }
+    .error { color: #ad291c }
+    @media (prefers-color-scheme: dark) {
+      :root { color-scheme: dark }
+      body { color: #edf3fa; background: #111922 }
+      main, textarea { color: inherit; background: #1c2633; border-color: #536373 }
+      header { color: #7ce2cf }
+      p, small, footer, input[type=file], textarea::placeholder { color: #becddd }
+      footer { border-color: #435362 }
+      textarea:disabled { background: #243342 }
+      #choices label:has(:checked) { border-color: #54d7bf; background: #123c39 }
+      .error { color: #ffa69a }
+      :focus-visible { outline-color: #82beff }
+    }
+  </style>
+  <script src="./import.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+        <circle cx="9" cy="7" r="4"/><path d="M2 21v-2a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v2M19 7v6m-3-3h6"/>
+      </svg>
+      AIStudio2API <span id="timer"></span>
+    </header>
+    <h1 id="title" tabindex="-1">AI Studio 账号导入</h1>
+    <noscript>请启用 JavaScript 后从 EasyCLIProxyAPI 插件侧栏进入。</noscript>
+    <form id="login" method="post" autocomplete="off" hidden>
+      <div id="source">
+        <p>从已登录 AI Studio 的指纹浏览器导出 Google Cookie。插件会连接 Google 识别账号，确认后由 CPA 保存凭证。</p>
+        <div class="row">
+          <label for="cookies">粘贴 Cookie</label>
+          <small id="format">支持 Cookie 请求头、JSON 和 Netscape 格式</small>
+        </div>
+        <textarea id="cookies" name="cookies" rows="4" required aria-invalid="false" aria-describedby="format"
+          placeholder="粘贴导出的内容，或在下方选择文件" spellcheck="false" autocapitalize="none" autocorrect="off" autocomplete="off"></textarea>
+        <div class="row">
+          <label for="file">或选择导出文件</label>
+          <small id="limit">.json 或 .txt，最大 2 MiB</small>
+        </div>
+        <input type="file" id="file" name="file" accept=".json,.txt,application/json,text/plain" aria-describedby="limit">
+      </div>
+      <div id="selection" hidden>
+        <p>每次导入一个账号。已有账号将更新登录状态，保留原有凭证设置。</p>
+        <fieldset>
+          <legend>选择要添加的账号</legend>
+          <div id="choices"></div>
+        </fieldset>
+      </div>
+      <div class="actions">
+        <button type="submit" id="submit">识别账号</button>
+        <button type="button" id="back" hidden>取消导入</button>
+      </div>
+    </form>
+    <p id="message" role="status"></p>
+    <button type="button" id="again" hidden>继续添加</button>
+    <footer>仅导入自己的账号。多账号环境的 Cookie 可能包含其他会话，建议使用单账号环境。请勿分享 Cookie 或导出文件。</footer>
+  </main>
+</body>
+</html>

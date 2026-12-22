@@ -24,7 +24,7 @@
 ---
 ## 核心特性
 
-Native 2.1.4 基于 [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) 和 [原插件 v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0)，同步了多账号引擎共享、会话续签、附件内存优化、Nano Banana 3 和语音转录。实际可用的模型和 API 取决于账号目录和 CPA 暴露的接口。插件内置的 Live WebSocket 和转录处理器不会自动为宿主新增路由。
+Native 2.1.5 基于 [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) 和 [原插件 v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0)，同步了多账号引擎共享、会话续签、附件内存优化、Nano Banana 3 和语音转录。实际可用的模型和 API 取决于账号目录和 CPA 暴露的接口。插件内置的 Live WebSocket 和转录处理器不会自动为宿主新增路由。
 
 - **进程内 SpiderMonkey BotGuard WAA 引擎**：直接将 Firefox 159 SpiderMonkey C++ 引擎静态链接进动态库（`.dylib` / `.so` / `.dll`），在 CLIProxyAPI 进程内毫秒级完成 Google BotGuard WAA 字节码解释与签名生成，无需安装 Python、Node.js、Playwright 或无头浏览器。
 - **Playground + Build 通道完整支持**：
@@ -145,9 +145,21 @@ plugins:
 
 ## 登录和凭证管理
 
+已在指纹浏览器登录的用户可以直接在 [EasyCLIProxyAPI 侧栏导入账号](#从指纹浏览器添加账号)，无需弹出浏览器或修改插件配置。需要全新登录时，使用以下 OAuth 入口。
+
 1. 在 EasyCLIProxyAPI 的 **OAuth 登录** 中选择 **AIStudio2API → 开始登录**。在运行 CPA 的机器上自动弹出的独立 Chrome / Edge / Brave 窗口中完成登录。不需要再点「在浏览器中打开」。若旧版或其他客户端仍自动打开第二个窗口，将宿主的授权浏览器设为「不自动打开」。
 2. 宿主轮询成功后保存凭证。也可运行 `cli-proxy-api --aistudio2api-login`，由 CPA 保存登录结果。`--aistudio2api-status` 只显示本地缓存数量，不代表宿主可用账号数。
 3. 在 **凭证管理** 中修改代理、前缀、优先级、权重、备注、排除模型和启用状态。配额、冷却重置及日志使用宿主入口。宿主本身的管理鉴权仍然有效。
+
+### 从指纹浏览器添加账号
+
+1. 在指纹浏览器中确认自己的账号能打开 [AI Studio](https://aistudio.google.com/)，使用该环境的 Cookie 导出功能导出 Google Cookie。推荐使用 JSON 数组，也支持 Playwright StorageState、Netscape `cookies.txt` 或单行 `Cookie` 请求头。
+2. 在 EasyCLIProxyAPI 侧栏打开 **插件 → AI Studio 账号导入**。粘贴导出的内容或选择文件（最大 2 MiB），点击 **识别账号**。
+3. 核对邮箱，选择一个账号并点击 **确认添加**。页面显示「账号已导入」后，即可在 **凭证管理** 中查看，或点击 **继续添加**。重新导入同一邮箱会更新登录状态并保留原有凭证设置。
+
+导入页使用 CPA 的管理鉴权和凭证保存流程。请从已连接的客户端进入，使用本机地址或 HTTPS。识别后请在页面倒计时结束前确认。取消、超时或重新开始会使上次选择失效。不提供插件侧栏的客户端可使用[凭证 JSON 导入](#无桌面环境导入)。
+
+插件用配置的 `proxy`（留空时使用宿主代理）连接 Google 识别账号，不会读取指纹浏览器的代理或指纹。一次只添加选中的邮箱，保存的 Google Cookie 仍可能包含该环境的其他会话，建议每个环境只登录一个账号。请勿分享 Cookie 或导出文件。若 Google 要求重新验证，请先在原浏览器完成验证再导出。
 
 ### 新模型没有出现在列表中
 
@@ -164,7 +176,8 @@ CPA 加载凭证时，插件按该账号的套餐、模型访问条件、调用�
 - **需要验证**时，用对应账号打开 [AI Studio 账号验证页](https://aistudio.google.com/verify-account)。如果已完成验证，直接点击**刷新凭证**，再点**刷新额度**。无需删除缓存或重复登录。
 - 服务运行期间，只有 Google 曾要求验证的账号会在手动或定时刷新凭证时发送一条 `Hi` 给 `gemma-4-26b-a4b-it`，最多输出 1 个 token，可能消耗少量额度。复查成功后才解除限制。模型不可用时不改用其他模型。生成服务未启动时只检查登录。
 - 插件首次加载已知失效或受限的凭证时会请求宿主立即复查。已启用凭证的默认刷新间隔是 30 分钟，实际时间由宿主调度。
-- **登录已失效**时，先刷新凭证。如果仍提示登录失效，请在宿主的 OAuth 入口重新登录同一账号。插件保留用户设置的启停开关。
+- **刚导入就提示登录已失效**时，升级插件并重启 CPA 核心，再点击 **刷新额度**。插件会识别同一登录下更新的短期 Cookie。无需先删除账号或清空缓存。
+- 若仍提示 **登录已失效**，请在原浏览器确认能打开 AI Studio，重新导出最新的 Google Cookie 并从侧栏导入同一邮箱，或使用宿主的 OAuth 入口重新登录。插件保留账号的启停设置。
 - CLIProxyAPI 8.1.27 在凭证刷新失败后，可能把账号受限、网络或代理错误也显示为 `token expired`。请查看**刷新额度**返回的具体原因。超时或请求过于频繁时可稍后重试。
 - 当前会话接口没有提供精确剩余额度。插件统计符合权限的基础模型数和其中未冷却的模型数，含专用接口模型，不重复计算别名。宿主还会应用凭证排除规则。模型实际调用仍可能受限。
 - 冷却条显示本地调度限制和预计恢复时间。只有所有可用通道都在冷却，才会列出该模型。**重置冷却**只清除本地记录，无法恢复 Google 额度或修复失效的登录。

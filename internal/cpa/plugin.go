@@ -190,11 +190,9 @@ func (p *Plugin) HandleMethod(method string, raw []byte) (any, error) {
 		return p.handleQuotaReset(raw)
 
 	case pluginabi.MethodManagementRegister:
-		return pluginapi.ManagementRegistrationResponse{
-			Resources: []pluginapi.ResourceRoute{{Path: loginResourcePath}},
-		}, nil
+		return managementRegistration(), nil
 	case pluginabi.MethodManagementHandle:
-		return handleLoginResource(raw)
+		return p.handleManagement(raw)
 
 	// CLI
 	case pluginabi.MethodCommandLineRegister:
@@ -363,7 +361,7 @@ func (p *Plugin) registrationPayload() rpcRegistration {
 			},
 			RequestLifecyclePlugin: false,
 			CommandLinePlugin:      true,
-			ManagementAPI:          true, // Only the static login instructions; no management routes.
+			ManagementAPI:          true,
 			QuotaProvider:          true,
 		},
 	}
@@ -421,7 +419,7 @@ func (p *Plugin) handleShutdown() (any, error) {
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 	p.mu.Unlock()
 	p.loginStateMu.Lock()
-	p.loginSession = nil
+	p.setLoginLocked(nil)
 	p.loginStateMu.Unlock()
 	if cancel != nil {
 		cancel()

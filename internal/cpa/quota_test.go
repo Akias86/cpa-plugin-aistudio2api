@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -205,6 +206,112 @@ func TestQuotaExpiredSigningCookie(t *testing.T) {
 	requireCredentialError(t, err, "auth_required", http.StatusUnauthorized)
 	if _, _, state, _ := pool.CredentialSnapshot(quotaID); state != aistudio.AccountAuthRequired {
 		t.Fatalf("expired cookie left runtime in %s", state)
+	}
+}
+
+// A new export of the same Google login can keep all signing cookies while
+// replacing the short-lived session cookies. Quota probes read the runtime file.
+func TestQuotaUsesLatestImportedSession(t *testing.T) {
+	for _, tc := range []struct {
+		name, cookie      string
+		cold, workerNewer bool
+	}{
+		{"reimport", "__Secure-1PSIDTS", false, false},
+		{"reimport_sidcc", "__Secure-3PSIDCC", false, false},
+		{"settings_after_worker_renewal", "__Secure-1PSIDTS", false, true},
+		{"upgrade_with_stale_cache", "__Secure-3PSIDTS", true, false},
+		{"restart_after_worker_renewal", "__Secure-1PSIDTS", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, pool := newQuotaPlugin(t)
+			_, initial, _, _ := pool.CredentialSnapshot(quotaID)
+			session := func(value string) aistudio.StorageState {
+				s := initial
+				s.Cookies = append(append([]aistudio.StateCookie(nil), initial.Cookies...), aistudio.StateCookie{
+					Name: tc.cookie, Value: value, Domain: ".google.com", Path: "/", Expires: -1, Secure: true,
+				})
+				return s
+			}
+			runtimeValue, hostValue := "old", "fresh"
+			if tc.workerNewer {
+				runtimeValue, hostValue = hostValue, runtimeValue
+			}
+			lease, err := pool.AcquireAccount(t.Context(), quotaID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cacheFile := lease.Account().StoragePath
+			if err := errors.Join(lease.SaveStorageState(session(runtimeValue)), lease.Release()); err != nil {
+				t.Fatal(err)
+			}
+			hostFile := filepath.Join(t.TempDir(), "aistudio2api-"+quotaID+".json")
+			parse := func(value string) pluginapi.AuthData {
+				t.Helper()
+				doc, _ := json.Marshal(map[string]any{
+					"type": cpa.ProviderID, "email": quotaID, "storage_state": session(value),
+					"proxy_url": "http://127.0.0.1:1", "locale": "en-US", "timezone": "UTC",
+				})
+				if err := os.WriteFile(hostFile, doc, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if tc.cold {
+					older := cacheFile
+					if tc.workerNewer {
+						older = hostFile
+					}
+					past := time.Now().Add(-time.Hour)
+					if err := os.Chtimes(older, past, past); err != nil {
+						t.Fatal(err)
+					}
+				}
+				req, _ := json.Marshal(pluginapi.AuthParseRequest{FileName: filepath.Base(hostFile), Path: hostFile, RawJSON: doc})
+				result, err := p.HandleMethod(pluginabi.MethodAuthParse, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return result.(pluginapi.AuthParseResponse).Auth
+			}
+			var prior pluginapi.AuthData
+			if !tc.cold && tc.workerNewer {
+				parse(hostValue)
+				lease, err := pool.AcquireAccount(t.Context(), quotaID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := errors.Join(lease.SaveStorageState(session(runtimeValue)), lease.Release()); err != nil {
+					t.Fatal(err)
+				}
+			} else if !tc.cold {
+				prior = parse(runtimeValue)
+				if err := pool.MarkAuthRequired(quotaID, "previous session"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			auth := parse(hostValue)
+			pool.SetSessionCheck(func(_ context.Context, acc *aistudio.Account) error {
+				state, err := aistudio.LoadStorageState(acc.StoragePath)
+				if err != nil {
+					return err
+				}
+				if v, _ := state.CookieValue(tc.cookie, "https://aistudio.google.com/", time.Now()); v != "fresh" {
+					return camoufoxnative.ErrAuthenticationRequired
+				}
+				return nil
+			})
+			req, _ := json.Marshal(pluginapi.QuotaFetchRequest{AuthID: auth.ID, StorageJSON: auth.StorageJSON})
+			if _, err := p.HandleMethod(pluginabi.MethodQuotaFetch, req); err != nil {
+				t.Fatalf("quota did not see the fresh session: %v", err)
+			}
+			if prior.StorageJSON != nil {
+				old, _ := json.Marshal(pluginapi.AuthRefreshRequest{AuthID: prior.ID, StorageJSON: prior.StorageJSON})
+				_, err := p.HandleMethod(pluginabi.MethodAuthRefresh, old)
+				requireCredentialError(t, err, "session_check_failed", http.StatusServiceUnavailable)
+			}
+			_, active, status, _ := pool.CredentialSnapshot(quotaID)
+			if v, _ := active.CookieValue(tc.cookie, "https://aistudio.google.com/", time.Now()); v != "fresh" || status != aistudio.AccountReady {
+				t.Fatalf("incorrect runtime state after import: %s", status)
+			}
+		})
 	}
 }
 

@@ -24,7 +24,7 @@
 ---
 ## Key Features
 
-Native 2.1.4 incorporates [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) via the [original plugin v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0), including shared engines, session renewal, reduced attachment memory usage, Nano Banana 3 and transcription support. Availability depends on each account's catalog and CPA's public routes. Internal Live WebSocket and transcription handlers do not automatically add endpoints to CPA.
+Native 2.1.5 incorporates [AIStudio2API v0.4.0](https://github.com/Mag1cFall/AIStudio2API/releases/tag/v0.4.0) via the [original plugin v1.3.0](https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/tag/v1.3.0), including shared engines, session renewal, reduced attachment memory usage, Nano Banana 3 and transcription support. Availability depends on each account's catalog and CPA's public routes. Internal Live WebSocket and transcription handlers do not automatically add endpoints to CPA.
 
 - **In-Process SpiderMonkey BotGuard WAA Engine**: Statically links the Firefox 159 SpiderMonkey C++ engine directly into the plugin shared library (`.dylib` / `.so` / `.dll`), executing Google BotGuard WAA bytecode and generating fresh proofs in milliseconds inside the CLIProxyAPI process—no Python, Node.js, Playwright, or headless browser required.
 - **Full Playground + Build Channel Support**:
@@ -145,9 +145,21 @@ plugins:
 
 ## Login and credentials
 
+If you already use AI Studio in a separate browser profile, [import that session from the EasyCLIProxyAPI sidebar](#import-an-existing-browser-session) without opening another browser or changing plugin settings. For a fresh login, use the OAuth flow below.
+
 1. In EasyCLIProxyAPI, choose **OAuth Login → AIStudio2API → Start Login**. Complete sign-in in the isolated Chrome / Edge / Brave window opened automatically on the machine running CPA. Do not click **Open in browser** again. If an older version or another client opens a second window, select **Do Not Open Automatically** in the host’s OAuth browser settings.
 2. CPA polls and saves the result. Alternatively run `cli-proxy-api --aistudio2api-login` to let CPA save a browser login. `--aistudio2api-status` reports the number of local cached sessions, not active CPA credentials.
 3. Edit the proxy, prefix, priority, weight, note, excluded models and enabled state in **Credentials**. Use the host's quota, cooldown reset and log views. Host management authentication still applies.
+
+### Import an existing browser session
+
+1. Verify you can open [AI Studio](https://aistudio.google.com/) in your own signed-in profile. Export Google cookies from that profile. A JSON cookie array is recommended. Playwright StorageState, Netscape `cookies.txt` and a single-line `Cookie` request header also work.
+2. Open **Plugins → AI Studio 账号导入** in the EasyCLIProxyAPI sidebar. Paste the export or select a file (up to 2 MiB), then click **识别账号** to identify available accounts.
+3. Check the email, select one account and click **确认添加**. Once the page shows **账号已导入**, open **Credentials** to view the saved account or click **继续添加** to import another. Importing the same email updates its session and preserves its credential settings.
+
+The page uses CPA management authentication and credential storage. Open it from a connected client over localhost or HTTPS. Confirm before the countdown ends. Canceling, timing out or starting over invalidates the previous selection. Clients without a plugin sidebar can use [credential JSON import](#headless-import).
+
+Account discovery connects to Google through the plugin's `proxy` or the host proxy if unset. It does not copy the browser fingerprint or proxy settings. CPA adds only the selected email, but the saved Google cookies may include other sessions from that profile. Prefer one account per profile. Keep cookies and exported files private. If Google requests verification, complete it in the original browser and export again.
 
 ### When a new model is missing
 
@@ -164,7 +176,8 @@ After a plan change or model launch, select **Refresh quota** and check the cred
 - If Google requires verification, open the [AI Studio verification page](https://aistudio.google.com/verify-account) with the affected account. Once verified, use **Refresh credentials**, then **Refresh quota**. You can keep the existing login and cache.
 - While the service is running, manual and scheduled credential refreshes send a single `Hi` to `gemma-4-26b-a4b-it` only for accounts flagged for verification. The one-token output limit keeps usage small. Only a successful response clears the restriction. The plugin never substitutes another model. When the service is stopped, it only checks the login.
 - On initial load, the plugin requests an immediate recheck for known expired or restricted accounts. Enabled credentials default to a 30-minute refresh interval. The host controls the actual schedule.
-- For **expired sessions**, refresh credentials first. If the login still fails, sign in to the same account through the host's OAuth login. The plugin preserves the account's enabled setting.
+- If the session appears **expired immediately after import**, update the plugin, restart the CPA core and select **Refresh quota**. The plugin detects updated short-lived cookies for the same login. Keep the account and cache in place.
+- If the session still appears **expired**, confirm that AI Studio opens in the original browser. Export fresh Google cookies and import the same email from the sidebar, or sign in again through the host's OAuth login. The plugin preserves the account's enabled setting.
 - CLIProxyAPI 8.1.27 can display `token expired` after a credential refresh fails because of an account restriction, network issue or proxy error. Check **Refresh quota** for the specific reason. Retry later for timeouts or rate limits.
 - The session interface provides no exact remaining balance. Counts cover eligible base models and the subset outside cooldown, including models that need special endpoints. Aliases add no extra entries. CPA may apply further exclusions. Individual requests can still hit limits.
 - Cooldown bars show local scheduling restrictions and estimated recovery times. A model appears only when all supported channels are cooling down. **Reset cooldown** only clears local records. It cannot restore Google quota or renew an expired login.

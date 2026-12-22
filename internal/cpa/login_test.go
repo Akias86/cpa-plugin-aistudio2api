@@ -2,16 +2,57 @@ package cpa
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/Mag1cFall/AIStudio2API/internal/api"
+	"github.com/Mag1cFall/AIStudio2API/internal/chromeauth"
 	"github.com/Mag1cFall/AIStudio2API/internal/pluginabi"
 	"github.com/Mag1cFall/AIStudio2API/internal/pluginapi"
 )
+
+func TestReloginReplacesSessionAfterCPAFileMerge(t *testing.T) {
+	dir := t.TempDir()
+	const id = "same@example.com"
+	name := authFileName(id)
+	previous := map[string]any{
+		"type": ProviderID, "email": id, "disabled": true, "priority": 7,
+		"storage_state": map[string]any{"cookies": []string{"old-state"}},
+		"cookie_header": "old-header", "cookies": []string{"old-cookies"},
+	}
+	raw, _ := json.Marshal(previous)
+	if err := os.WriteFile(filepath.Join(dir, name), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := decodeCredential(nil, map[string]any{"email": id, "cookie_header": testCookieHeader}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, err := loginAuthData(dir, chromeauth.CookieAccount{Email: id, AuthUser: 2}, *fresh.state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Match CPA's MergeExistingAuthMetadata and mergedStorageJSON on re-login.
+	maps.Copy(previous, auth.Metadata)
+	var saved map[string]any
+	if err := json.Unmarshal(auth.StorageJSON, &saved); err != nil {
+		t.Fatal(err)
+	}
+	maps.Copy(saved, previous)
+	raw, _ = json.Marshal(saved)
+	parsed, err := decodeCredential(raw, nil, nil)
+	if err != nil || parsed.state == nil || parsed.state.Cookies[0].Value != "test-secret" ||
+		strings.Contains(string(raw), "old-") || !parsed.disabled() || parsed.fields["auth_user"] != json.Number("2") {
+		t.Fatal("CPA file merge restored stale session data or lost the selected account")
+	}
+	normal, err := parsed.authData(name, nil)
+	if err != nil || normal.Metadata["storage_state"] != nil || normal.Metadata["cookie_header"] != nil || normal.Metadata["cookies"] != nil {
+		t.Fatal("login-only session override escaped into parsed credential metadata")
+	}
+}
 
 func TestNativeImportAndRelogin(t *testing.T) {
 	const id = "user@example.com"
@@ -35,7 +76,7 @@ func TestNativeImportAndRelogin(t *testing.T) {
 	if err := os.WriteFile(path, previous, 0600); err != nil {
 		t.Fatal(err)
 	}
-	account := api.AdminAccount{ID: id}
+	account := chromeauth.CookieAccount{Email: id}
 	auth, err = loginAuthData(dir, account, *session.state)
 	if err != nil {
 		t.Fatal(err)
@@ -80,8 +121,8 @@ func TestLoginUsesPluginResourceInsteadOfOpeningSecondBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := out.(pluginapi.ManagementRegistrationResponse)
-	if len(reg.Routes) != 0 || len(reg.Resources) != 1 || reg.Resources[0].Path != path || reg.Resources[0].Menu != "" {
-		t.Fatal("only the menu-free login resource should be registered")
+	if len(reg.Resources) == 0 || reg.Resources[0].Path != path || reg.Resources[0].Menu != "" {
+		t.Fatal("expected the menu-free login resource")
 	}
 	raw, _ := json.Marshal(pluginapi.ManagementRequest{Method: "GET", Path: path})
 	out, err = p.HandleMethod(pluginabi.MethodManagementHandle, raw)
